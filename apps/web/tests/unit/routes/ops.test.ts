@@ -9,7 +9,15 @@
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type Config, makeProject, type Runtime } from "@loctx/core";
+import {
+  type Config,
+  LifecycleError,
+  makeProject,
+  ProjectFrozenError,
+  type ProjectId,
+  type ProjectLifecycle,
+  type Runtime,
+} from "@loctx/core";
 import { Hono } from "hono";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { mountOps } from "../../../server/api/ops.js";
@@ -37,6 +45,7 @@ beforeEach(() => {
 function opsApp(
   parts: Parameters<typeof fakeRuntime>[0] = {},
   tracker: RebuildTracker = createRebuildTracker(),
+  lifecycle?: Pick<ProjectLifecycle, "discardArchive">,
 ): { app: Hono; runtime: Runtime; tracker: RebuildTracker; config: Config } {
   const config = fakeConfig({ workspaceRoots: [root] });
   // Point the daemon-lock read at this test's tmp data dir (default
@@ -44,10 +53,11 @@ function opsApp(
   (config.paths as { dataDir: string }).dataDir = dataDir;
   (config.paths as { vectorDir: string }).vectorDir = join(dataDir, "vectors");
   (config.paths as { stateDb: string }).stateDb = join(dataDir, "state.sqlite3");
+  (config.paths as { archiveDir: string }).archiveDir = join(dataDir, "archives");
   const runtime = fakeRuntime(parts);
   const app = new Hono();
   registerErrorBoundary(app);
-  mountOps(app, config, async () => runtime, tracker);
+  mountOps(app, config, async () => runtime, tracker, lifecycle as ProjectLifecycle | undefined);
   return { app, runtime, tracker, config };
 }
 
@@ -292,5 +302,103 @@ describe("POST /api/restart and /api/stop", () => {
     const { app } = opsApp();
     expect((await postJson(app, "/api/restart", {})).status).toBe(409);
     expect((await postJson(app, "/api/stop", {})).status).toBe(409);
+  });
+});
+
+describe("archives (#594 R13, R17)", () => {
+  function plantArchive(): string {
+    const dir = join(dataDir, "archives");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `${demoId}.loctxarc`);
+    writeFileSync(file, "archive");
+    writeFileSync(join(dir, `${demoId}.loctxarc.tmp`), "tmp");
+    return file;
+  }
+
+  it("/api/reset/project deletes the archive files and un-archives (no lifecycle service)", async () => {
+    const file = plantArchive();
+    const discarded: string[] = [];
+    const { app } = opsApp({
+      state: {
+        discardArchiveState: (id: ProjectId) => {
+          discarded.push(id);
+          return true;
+        },
+      } as Partial<Runtime["state"]>,
+    });
+    expect((await postJson(app, "/api/reset/project", { path: demoRoot })).status).toBe(200);
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(`${file}.tmp`)).toBe(false);
+    expect(discarded).toEqual([demoId]);
+  });
+
+  it("/api/reset/project goes through the lifecycle service and 409s while it is busy", async () => {
+    const calls: string[] = [];
+    let busy = false;
+    const lifecycle = {
+      discardArchive: (id: ProjectId) => {
+        calls.push(id);
+        if (busy) throw new LifecycleError("busy", "archiving already in flight");
+      },
+    };
+    const deleted: string[] = [];
+    const { app } = opsApp(
+      {
+        state: { deleteProject: (id: string) => void deleted.push(id) } as Partial<
+          Runtime["state"]
+        >,
+      },
+      createRebuildTracker(),
+      lifecycle,
+    );
+    expect((await postJson(app, "/api/reset/project", { path: demoRoot })).status).toBe(200);
+    busy = true;
+    const r = await postJson(app, "/api/reset/project", { path: demoRoot });
+    expect(r.status).toBe(409);
+    expect((r.body as { error: string }).error).toContain("in flight");
+    expect(calls).toEqual([demoId, demoId]);
+    expect(deleted).toEqual([demoId]);
+  });
+
+  it("/api/rebuild deletes an archived project's archive before the purge", async () => {
+    const file = plantArchive();
+    const events: string[] = [];
+    const { app } = opsApp({
+      discovery: { resolveProject: () => makeProject(demoRoot) },
+      state: {
+        discardArchiveState: () => {
+          events.push(`discard:${existsSync(file)}`);
+          return true;
+        },
+        purgeProjectContents: () => void events.push("purge"),
+      } as Partial<Runtime["state"]>,
+    });
+    expect((await postJson(app, "/api/rebuild", { path: demoRoot })).status).toBe(202);
+    await vi.waitFor(() => expect(events).toContain("purge"));
+    expect(events).toEqual(["discard:false", "purge"]);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("/api/index with an archived project's path 409s with a restore hint", async () => {
+    const project = makeProject(demoRoot);
+    const { app } = opsApp({
+      discovery: { resolveProject: () => project },
+      indexer: {
+        indexProject: async () => {
+          throw new ProjectFrozenError(project.id, project.name, "archived", null);
+        },
+      } as Partial<Runtime["indexer"]>,
+    });
+    const r = await postJson(app, "/api/index", { path: demoRoot });
+    expect(r.status).toBe(409);
+    expect(r.body).toMatchObject({ lifecycle: "archived", hint: "restore the project first" });
+  });
+
+  it("/api/reset/index removes the archive dir too", async () => {
+    const file = plantArchive();
+    const { app } = opsApp();
+    expect((await postJson(app, "/api/reset/index", {})).status).toBe(200);
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(join(dataDir, "archives"))).toBe(false);
   });
 });

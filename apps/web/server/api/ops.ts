@@ -31,8 +31,13 @@ import { rmSync } from "node:fs";
 import {
   assertNotReconciling,
   type Config,
+  deleteArchiveFiles,
   inventoryProjects,
+  LifecycleError,
   makeProject,
+  ProjectFrozenError,
+  type ProjectId,
+  type ProjectLifecycle,
   ReconcileInFlightError,
   type Runtime,
   readActiveDaemon,
@@ -68,11 +73,52 @@ function reconcileConflict(c: Context, rt: Runtime, opName: string): Response | 
   }
 }
 
+/** The 409 body for an index request on an archived or mid-op project (#594 R13). */
+function frozenConflict(c: Context, err: ProjectFrozenError): Response {
+  return c.json(
+    {
+      error: err.message,
+      projectId: err.projectId,
+      lifecycle: err.lifecycle,
+      op: err.op,
+      hint: "restore the project first",
+    },
+    409,
+  );
+}
+
+/**
+ * Drop a project's archive before its data is purged or rebuilt (#594
+ * R17). Through the lifecycle service when the daemon has one (it
+ * refuses while an archive or restore runs: the message comes back);
+ * otherwise delete the files and un-archive the row directly.
+ */
+function discardArchive(
+  lifecycle: ProjectLifecycle | undefined,
+  config: Config,
+  rt: Runtime,
+  id: ProjectId,
+): string | null {
+  if (lifecycle === undefined) {
+    deleteArchiveFiles(config.paths, id);
+    rt.state.discardArchiveState(id, new Date());
+    return null;
+  }
+  try {
+    lifecycle.discardArchive(id);
+    return null;
+  } catch (err) {
+    if (err instanceof LifecycleError) return err.message;
+    throw err;
+  }
+}
+
 export function mountOps(
   app: Hono,
   config: Config,
   getRuntime: () => Promise<Runtime>,
   rebuildTracker: RebuildTracker,
+  lifecycle?: ProjectLifecycle,
 ): void {
   app.post("/api/index", async (c) => {
     // Body-less POST means "index everything" — keep that trigger
@@ -107,7 +153,16 @@ export function mountOps(
       elapsedSeconds: number;
     }> = [];
     for (const project of projects) {
-      const summary = await rt.indexer.indexProject(project);
+      let summary: Awaited<ReturnType<typeof rt.indexer.indexProject>>;
+      try {
+        summary = await rt.indexer.indexProject(project);
+      } catch (err) {
+        if (!(err instanceof ProjectFrozenError)) throw err;
+        // An explicit path names the project: say why. "Index all" skips
+        // archived and mid-op projects (#594 R13).
+        if (path !== "") return frozenConflict(c, err);
+        continue;
+      }
       summaries.push({
         projectId: project.id,
         name: project.name,
@@ -162,9 +217,11 @@ export function mountOps(
     rmSync(config.paths.stateDb, { force: true });
     rmSync(`${config.paths.stateDb}-wal`, { force: true });
     rmSync(`${config.paths.stateDb}-shm`, { force: true });
+    // Archives (#594) belong to the state they were cut from.
+    rmSync(config.paths.archiveDir, { recursive: true, force: true });
     return c.json({
       ok: true,
-      cleared: [config.paths.vectorDir, config.paths.stateDb],
+      cleared: [config.paths.vectorDir, config.paths.stateDb, config.paths.archiveDir],
     });
   });
 
@@ -180,6 +237,8 @@ export function mountOps(
     // CLI `loctx purge` retains a file-deletion path for the no-daemon case.
     const rt = await getRuntime();
     const project = makeProject(confined);
+    const busy = discardArchive(lifecycle, config, rt, project.id);
+    if (busy !== null) return c.json({ error: busy }, 409);
     await rt.vectors.deleteProjectChunks(project.id);
     rt.state.deleteProject(project.id);
     return c.json({
@@ -233,6 +292,13 @@ export function mountOps(
           reason:
             "reconciler is currently walking this project — wait for it to finish (visible on the bell + /projects)",
         });
+        continue;
+      }
+      // An archived project is rebuilt from disk; its archive goes first
+      // (#594 R17). Refused while an archive or restore runs.
+      const busy = discardArchive(lifecycle, config, rt, project.id);
+      if (busy !== null) {
+        rejected.push({ projectId: project.id, name: project.name, reason: busy });
         continue;
       }
       const job = rebuildTracker.start(project.id, project.name);

@@ -1,5 +1,6 @@
 export { AsyncMutex, mapWithConcurrency } from "./concurrency.js";
 export {
+  assertProjectWritable,
   type ChunkerFn,
   type FileIndexResult,
   type FilterFactory,

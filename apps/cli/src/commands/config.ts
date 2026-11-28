@@ -89,8 +89,10 @@ export function registerResetCommands(program: Command): void {
       rmSync(config.paths.stateDb, { force: true });
       rmSync(`${config.paths.stateDb}-wal`, { force: true });
       rmSync(`${config.paths.stateDb}-shm`, { force: true });
+      // Archives (#594) belong to the state they were cut from.
+      rmSync(config.paths.archiveDir, { recursive: true, force: true });
       console.error(
-        `[loctx reset index] cleared ${config.paths.vectorDir} and ${config.paths.stateDb}.`,
+        `[loctx reset index] cleared ${config.paths.vectorDir}, ${config.paths.stateDb} and ${config.paths.archiveDir}.`,
       );
       console.error("[loctx reset index] run 'loctx index' to rebuild.");
     });

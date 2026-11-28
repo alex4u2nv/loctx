@@ -31,6 +31,7 @@ function statusConfig(): Config {
       stateDb: join(dir, "state.sqlite3"),
       vectorDir: join(dir, "vectors"),
       logsDir: join(dir, "logs"),
+      archiveDir: join(dir, "archives"),
     },
     embedding: { provider: "huggingface-transformers", model: "m", normalize: true },
     retrieval: { mode: "hybrid", rrfK: 60 },

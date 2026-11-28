@@ -24,6 +24,7 @@ export function fakeConfig(overrides: Partial<Config> = {}): Config {
       stateDb: "/tmp/loctx-test-data/state.sqlite3",
       vectorDir: "/tmp/loctx-test-data/vectors",
       logDir: "/tmp/loctx-test-data/logs",
+      archiveDir: "/tmp/loctx-test-data/archives",
     },
     ...overrides,
   } as unknown as Config;
@@ -99,6 +100,7 @@ export function fakeRuntime(parts: FakeRuntimeParts = {}): Runtime {
       markProjectReconciled: () => undefined,
       purgeProjectContents: () => undefined,
       deleteProject: () => undefined,
+      discardArchiveState: () => false,
       ...parts.state,
     },
     reconciler: {

@@ -1,5 +1,6 @@
 /**
- * Project lifecycle transitions (#593): sleep, wake and wake-on-use.
+ * Project lifecycle transitions: sleep, wake and wake-on-use (#593),
+ * archive and restore (#594, sequences in `archive-steps.ts`).
  *
  * One instance per daemon, built in `apps/cli/src/start.ts` and handed
  * to the web app. Everything only the daemon has (the watcher registry)
@@ -10,15 +11,23 @@
  * In-flight bookkeeping: one entry per project in `ops`, keyed by the
  * internal op. A second call of the same op shares the first one's
  * promise; any other call for that project rejects with `busy`. The
- * last result or failure per project is kept in memory only.
+ * last result or failure per project is kept in memory only. Archive
+ * and restore also queue on one daemon-wide mutex (#594 R12); they are
+ * listed by `inflight()` from the moment they are accepted.
  */
 
+import { statSync } from "node:fs";
+import { AsyncMutex } from "../indexing/concurrency.js";
 import type { Reconciler } from "../indexing/reconciler.js";
 import type { EmbeddingIdentity, Project, ProjectId } from "../models.js";
 import type { StoragePaths } from "../paths.js";
+import { freeDiskBytes } from "../storage/disk.js";
 import type { StateStore } from "../storage/state.js";
 import type { ProjectRecord } from "../storage/state-types.js";
 import type { VectorStore } from "../storage/vectors.js";
+import { archivePathsFor, deleteArchiveFiles } from "./archive.js";
+import { readArchiveManifest } from "./archive-format.js";
+import { ArchiveSteps, incompatibility } from "./archive-steps.js";
 import {
   type ActivitySource,
   LifecycleError,
@@ -28,9 +37,30 @@ import {
   type LifecycleResult,
   type LifecycleState,
   type LifecycleVerb,
+  type RestoreFallback,
   type TransitionReason,
   type WatcherPort,
 } from "./types.js";
+
+/** Test-only seams (#594 kill tests). */
+export interface LifecycleTestHooks {
+  /**
+   * Runs after each named archive / restore step (`A1`..`A9`,
+   * `R1`..`R8`). A throw stands in for the process dying at that point:
+   * it propagates unchanged and no rollback runs.
+   */
+  afterStep?(verb: LifecycleVerb, step: string): void;
+}
+
+/** Manifest summary for UI and plans (#594). */
+export interface ArchiveInfo {
+  readonly bytes: number;
+  readonly archivedAt: string;
+  readonly files: number;
+  readonly chunks: number;
+  /** False when restore would take a fallback (identity, format). */
+  readonly restorable: boolean;
+}
 
 export interface LifecycleDeps {
   readonly state: StateStore;
@@ -45,9 +75,10 @@ export interface LifecycleDeps {
   ) => Promise<{ enqueued: number }>;
   readonly clock?: () => Date;
   readonly log?: (line: string) => void;
+  /** Free bytes on the volume holding `dir`; defaults to statfs (R11). */
+  readonly freeBytes?: (dir: string) => number;
+  readonly testHooks?: LifecycleTestHooks;
 }
-// `vectors`, `identity` and `paths` are unused until #594; declaring them
-// now keeps the constructor signature stable across the story.
 
 /** `"sleep"` is short and never listed by `inflight()`, but still guards against a concurrent wake. */
 type OpKey = LifecycleOp | "sleep";
@@ -79,10 +110,32 @@ export class ProjectLifecycle {
   private readonly results = new Map<ProjectId, LifecycleResult | LifecycleFailure>();
   private readonly clock: () => Date;
   private readonly log: (line: string) => void;
+  /** One archive or restore at a time per daemon (R12). */
+  private readonly heavy = new AsyncMutex();
+  private readonly steps: ArchiveSteps;
+  private readonly infoCache = new Map<
+    ProjectId,
+    { readonly mtimeMs: number; readonly size: number; readonly info: ArchiveInfo }
+  >();
 
   constructor(private readonly deps: LifecycleDeps) {
     this.clock = deps.clock ?? (() => new Date());
     this.log = deps.log ?? ((line) => console.error(line));
+    this.steps = new ArchiveSteps({
+      state: deps.state,
+      vectors: deps.vectors,
+      identity: deps.identity,
+      paths: deps.paths,
+      watchers: deps.watchers,
+      reconcilingProjectId: () => {
+        const s = deps.reconciler.status();
+        return s.running ? s.currentProjectId : null;
+      },
+      clock: this.clock,
+      log: this.log,
+      freeBytes: deps.freeBytes ?? freeDiskBytes,
+      afterStep: (verb, step) => deps.testHooks?.afterStep?.(verb, step),
+    });
   }
 
   /**
@@ -119,15 +172,13 @@ export class ProjectLifecycle {
    */
   wake(id: ProjectId, opts: { readonly reason: TransitionReason }): Promise<LifecycleResult> {
     const { reason } = opts;
+    // A wake that lands on an in-flight restore joins it.
+    const cur = this.ops.get(id);
+    if (cur?.op === "restoring") return cur.promise;
     return this.guarded(id, "waking", () => {
       const rec = this.require(id, ["awake", "sleeping", "archived"]);
-      // #594 routes archived to restore; until then it is the wrong state.
-      if (rec.lifecycle === "archived") {
-        throw new LifecycleError(
-          "wrong_state",
-          `${rec.name} is archived; restore is not available`,
-        );
-      }
+      // #594 R16: waking an archived project is a restore.
+      if (rec.lifecycle === "archived") return this.restore(id, { reason });
       if (rec.lifecycle === "awake") {
         const at = this.clock().toISOString();
         return Promise.resolve(this.result(id, "wake", "awake", "awake", reason, at, null, []));
@@ -136,19 +187,133 @@ export class ProjectLifecycle {
       return this.run(id, "waking", reason, async (startedAt) => {
         this.deps.state.setProjectLifecycle(id, "awake", this.clock()); // W1
         const warnings: string[] = [];
-        try {
-          await this.deps.watchers.attach(project); // W2
-        } catch (err) {
-          warnings.push(`watcher: ${errorMessage(err)}`);
-        }
-        // W3: through reconcileAll (serialized, flips status().running)
-        // rather than reconcileProject, so /api/index cannot race it (#207).
-        const [summary] = await this.deps.reconciler.reconcileAll([project], { trustStat: true });
-        await this.deps.backfillAnalyzers(undefined, { projectIds: [id] }); // W4
-        const reindexed = summary?.reindexed ?? null;
+        const reindexed = await this.catchUp(project, warnings); // W2..W4
         return this.result(id, "wake", "sleeping", "awake", reason, startedAt, reindexed, warnings);
       });
     });
+  }
+
+  /**
+   * Archive a project (#594): write `<archiveDir>/<id>.loctxarc`, then
+   * remove its rows and vectors. Allowed from awake or sleeping, for an
+   * opted-in or inactive project that has rows (R2). Queues behind any
+   * other archive or restore (R12).
+   */
+  archive(id: ProjectId, opts: { readonly reason: TransitionReason }): Promise<LifecycleResult> {
+    const { reason } = opts;
+    return this.guarded(id, "archiving", () => {
+      this.steps.checkArchivable(id); // fail fast; A0 re-checks under the mutex
+      return this.run(id, "archiving", reason, (startedAt) =>
+        this.heavy.runExclusive(async () => {
+          const out = await this.steps.archive(id);
+          return this.result(
+            id,
+            "archive",
+            out.from,
+            "archived",
+            reason,
+            startedAt,
+            null,
+            out.warnings,
+            {
+              archiveBytes: out.archiveBytes,
+            },
+          );
+        }),
+      );
+    });
+  }
+
+  /**
+   * Restore an archived project (#594): reinsert its rows and vectors
+   * without embedding, mark it awake, delete the archive, then (for an
+   * opted-in project) attach a watcher and run one reconcile. An archive
+   * that cannot be used is discarded and the project re-indexes from
+   * disk; `fallback` says why (R8).
+   */
+  restore(id: ProjectId, opts: { readonly reason: TransitionReason }): Promise<LifecycleResult> {
+    const { reason } = opts;
+    return this.guarded(id, "restoring", () => {
+      this.steps.checkRestorable(id);
+      return this.run(id, "restoring", reason, (startedAt) =>
+        this.heavy.runExclusive(async () => {
+          const out = await this.steps.restore(id);
+          const warnings = [...out.warnings];
+          // R9: an inactive project gets its rows back and nothing else.
+          const reindexed = out.record.active
+            ? await this.catchUpAfterRestore(toProject(out.record), warnings)
+            : null;
+          return this.result(
+            id,
+            "restore",
+            "archived",
+            "awake",
+            reason,
+            startedAt,
+            reindexed,
+            warnings,
+            {
+              fallback: out.fallback,
+            },
+          );
+        }),
+      );
+    });
+  }
+
+  /** Manifest summary of a project's archive, or null without one. Cached by (mtime, size). */
+  archiveInfo(id: ProjectId): ArchiveInfo | null {
+    const path = archivePathsFor(this.deps.paths, id).archive;
+    let st: { mtimeMs: number; size: number };
+    try {
+      st = statSync(path);
+    } catch {
+      this.infoCache.delete(id);
+      return null;
+    }
+    const cached = this.infoCache.get(id);
+    if (cached !== undefined && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.info;
+    }
+    let info: ArchiveInfo;
+    try {
+      const m = readArchiveManifest(path);
+      info = Object.freeze({
+        bytes: st.size,
+        archivedAt: m.archivedAt,
+        files: m.counts.files,
+        chunks: m.counts.chunks,
+        restorable: incompatibility(m, id, this.deps.identity) === null,
+      });
+    } catch {
+      info = Object.freeze({
+        bytes: st.size,
+        archivedAt: new Date(st.mtimeMs).toISOString(),
+        files: 0,
+        chunks: 0,
+        restorable: false,
+      });
+    }
+    this.infoCache.set(id, { mtimeMs: st.mtimeMs, size: st.size, info });
+    return info;
+  }
+
+  /**
+   * Delete a project's archive and un-archive its row without restoring
+   * (purge, rebuild). Throws `busy` while any op runs for the project.
+   */
+  discardArchive(id: ProjectId): void {
+    const cur = this.ops.get(id);
+    if (cur !== undefined) {
+      throw new LifecycleError("busy", `${cur.op} already in flight for ${id}`);
+    }
+    const rec = this.deps.state.getProjectRecord(id);
+    if (rec !== null && rec.lifecycleOp !== null) {
+      throw new LifecycleError("busy", `${rec.lifecycleOp} in progress for ${rec.name}`);
+    }
+    deleteArchiveFiles(this.deps.paths, id);
+    this.infoCache.delete(id);
+    if (rec !== null) this.deps.state.discardArchiveState(id, this.clock());
   }
 
   /** Pin or unpin a project. Throws `not_found` for an unknown id. */
@@ -160,8 +325,9 @@ export class ProjectLifecycle {
 
   /**
    * Use of a project (R7): a sleeping, opted-in project starts waking in
-   * the background. Watcher events never wake (a sleeping project has
-   * none, and a stray late event must not undo a sleep). Never throws;
+   * the background, an archived one restoring (#594 R16). Watcher events
+   * never wake (a sleeping project has none, and a stray late event must
+   * not undo a sleep). Never throws;
    * the caller is served from the existing index and does not wait.
    */
   noteUse(id: ProjectId, source: ActivitySource): void {
@@ -169,10 +335,13 @@ export class ProjectLifecycle {
     try {
       const rec = this.deps.state.getProjectRecord(id);
       if (rec === null || !rec.active || rec.lifecycleOp !== null || this.ops.has(id)) return;
-      // #594: archived → restore.
-      if (rec.lifecycle !== "sleeping") return;
-      this.wake(id, { reason: "use" }).catch((err: unknown) => {
-        this.log(`[loctx lifecycle] wake-on-use for ${rec.name} failed: ${errorMessage(err)}`);
+      if (rec.lifecycle === "awake") return;
+      // An archived project restores (#594 R16); a sleeping one wakes.
+      const verb = rec.lifecycle === "archived" ? "restore" : "wake";
+      const started =
+        verb === "restore" ? this.restore(id, { reason: "use" }) : this.wake(id, { reason: "use" });
+      started.catch((err: unknown) => {
+        this.log(`[loctx lifecycle] ${verb}-on-use for ${rec.name} failed: ${errorMessage(err)}`);
       });
     } catch (err) {
       this.log(`[loctx lifecycle] noteUse for ${id} failed: ${errorMessage(err)}`);
@@ -199,9 +368,14 @@ export class ProjectLifecycle {
     return this.results.get(id) ?? null;
   }
 
-  /** Boot-time crash recovery. No-op here; #594 fills it. */
+  /**
+   * Boot-time crash recovery (#594 R18), before any watcher starts:
+   * finish or roll back persisted archive / restore ops, sweep stray
+   * archive and temp files, and clear leftover rows and vectors of
+   * archived projects. Never throws.
+   */
   async recover(): Promise<void> {
-    // Nothing persisted to recover before #594's archiving / restoring ops.
+    await this.heavy.runExclusive(() => this.steps.recover());
   }
 
   // ---- internals -------------------------------------------------------
@@ -269,6 +443,36 @@ export class ProjectLifecycle {
     return promise;
   }
 
+  /**
+   * The steps after a project becomes awake (wake W2..W4, restore R9):
+   * attach a watcher (a failure is a warning), run one stat-trusting
+   * reconcile through `reconcileAll` (serialized, flips
+   * `status().running`, so /api/index cannot race it, #207), then
+   * backfill missing analyzers for this project alone. Returns the
+   * files the reconcile re-embedded.
+   */
+  private async catchUp(project: Project, warnings: string[]): Promise<number | null> {
+    try {
+      await this.deps.watchers.attach(project);
+    } catch (err) {
+      warnings.push(`watcher: ${errorMessage(err)}`);
+    }
+    const [summary] = await this.deps.reconciler.reconcileAll([project], { trustStat: true });
+    await this.deps.backfillAnalyzers(undefined, { projectIds: [project.id] });
+    return summary?.reindexed ?? null;
+  }
+
+  /** R9: after the commit a catch-up failure is a warning; the project stays awake. */
+  private async catchUpAfterRestore(project: Project, warnings: string[]): Promise<number | null> {
+    try {
+      return await this.catchUp(project, warnings);
+    } catch (err) {
+      warnings.push(`reconcile after restore: ${errorMessage(err)}`);
+      this.log(`[loctx lifecycle] reconcile after restoring ${project.name}: ${errorMessage(err)}`);
+      return null;
+    }
+  }
+
   /** Read the row and check the shared preconditions (table in #593). */
   private require(id: ProjectId, states: ReadonlyArray<LifecycleState>): ProjectRecord {
     const rec = this.deps.state.getProjectRecord(id);
@@ -292,6 +496,10 @@ export class ProjectLifecycle {
     startedAt: string,
     reindexed: number | null,
     warnings: ReadonlyArray<string>,
+    extra: {
+      readonly fallback?: RestoreFallback | null;
+      readonly archiveBytes?: number | null;
+    } = {},
   ): LifecycleResult {
     return Object.freeze({
       projectId,
@@ -302,8 +510,8 @@ export class ProjectLifecycle {
       startedAt,
       finishedAt: this.clock().toISOString(),
       reindexed,
-      fallback: null,
-      archiveBytes: null,
+      fallback: extra.fallback ?? null,
+      archiveBytes: extra.archiveBytes ?? null,
       warnings: Object.freeze([...warnings]),
     });
   }

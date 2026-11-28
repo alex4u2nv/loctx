@@ -61,8 +61,36 @@ export class LifecycleError extends Error {
   }
 }
 
-/** Declared by #594 (restore fell back to a full re-index); never set before it. */
-export type RestoreFallback = never;
+/**
+ * Why a restore fell back to a full re-index from disk (#594 R8):
+ * the archive's format or codec is unknown (`format`), it was written
+ * under another embedding identity or dimension (`identity`), by a newer
+ * schema (`schema`), its hashes or structure do not check out
+ * (`corrupt`), its tables lack columns the live schema requires
+ * (`columns`), or the file is gone (`missing`).
+ */
+export type RestoreFallback = "format" | "identity" | "schema" | "corrupt" | "columns" | "missing";
+
+/**
+ * Thrown by the indexer's write paths for a project that is archived or
+ * has an archive / restore op in flight (#594 R13). Transports map it to
+ * a 409 or a tool error: restore the project first.
+ */
+export class ProjectFrozenError extends Error {
+  constructor(
+    readonly projectId: ProjectId,
+    readonly projectName: string,
+    readonly lifecycle: LifecycleState,
+    readonly op: PersistedLifecycleOp | null,
+  ) {
+    super(
+      op !== null
+        ? `${projectName} is ${op === "archiving" ? "being archived" : "being restored"}; wait for it to finish`
+        : `${projectName} is archived; restore the project first`,
+    );
+    this.name = "ProjectFrozenError";
+  }
+}
 
 export interface LifecycleResult {
   readonly projectId: ProjectId;

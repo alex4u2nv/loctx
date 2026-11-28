@@ -23,6 +23,7 @@ import {
   inventoryProjects,
   isValueTool,
   noteScopedUse,
+  ProjectFrozenError,
   type ProjectId,
   parseFindLiteralToolInput,
   parseFindUsagesToolInput,
@@ -475,7 +476,16 @@ export const tools = {
 
     const summaries: RefreshOutput["summaries"][number][] = [];
     for (const project of projects) {
-      const summary = await runtime.indexer.indexProject(project);
+      let summary: Awaited<ReturnType<typeof runtime.indexer.indexProject>>;
+      try {
+        summary = await runtime.indexer.indexProject(project);
+      } catch (err) {
+        if (!(err instanceof ProjectFrozenError)) throw err;
+        // Archived or mid archive / restore (#594 R13): a scoped refresh
+        // says so; a workspace-wide one skips the project.
+        if (path !== undefined) throw new ToolError(err.message);
+        continue;
+      }
       summaries.push({
         projectId: summary.project.id,
         indexed: summary.indexed,

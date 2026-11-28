@@ -24,5 +24,6 @@ export {
   purgeProjectVectors,
   type VectorMatch,
   type VectorQuery,
+  type VectorRecord,
   type VectorStore,
 } from "./vectors.js";

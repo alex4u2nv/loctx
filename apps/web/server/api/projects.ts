@@ -409,14 +409,23 @@ export function mountProjects(
       // touch's wake-on-use then joins it). Without a lifecycle service
       // (bare test harness) the row is set awake and activation
       // continues as before.
-      const sleeping = rt.state.getProjectRecord(project.id)?.lifecycle === "sleeping";
+      // An archived project (#594) restores the same way: the restore
+      // brings its rows back and runs the catch-up reconcile.
+      const current = rt.state.getProjectRecord(project.id)?.lifecycle;
+      const sleeping = current === "sleeping";
       const waking =
-        sleeping && lifecycle !== undefined ? lifecycle.wake(project.id, { reason: "user" }) : null;
+        lifecycle === undefined
+          ? null
+          : sleeping
+            ? lifecycle.wake(project.id, { reason: "user" })
+            : current === "archived"
+              ? lifecycle.restore(project.id, { reason: "user" })
+              : null;
       rt.activity.touch(project.id, "user");
       if (waking !== null) {
         void waking.catch((err: unknown) =>
           console.error(
-            `[activate] wake failed for ${project.name}: ${err instanceof Error ? err.message : String(err)}`,
+            `[activate] ${sleeping ? "wake" : "restore"} failed for ${project.name}: ${err instanceof Error ? err.message : String(err)}`,
           ),
         );
         return c.json({

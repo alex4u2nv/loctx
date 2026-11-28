@@ -10,7 +10,14 @@ import { type CodeChunk, chunkFile, detectLanguage } from "../chunking/index.js"
 import { chunkIdFor, fileIdFor } from "../discovery.js";
 import type { EmbeddingProvider } from "../embeddings/index.js";
 import { ignoredSubpath, type ProjectFilter } from "../filtering.js";
-import { type ChunkId, type FileId, identityToString, type Project } from "../models.js";
+import { ProjectFrozenError } from "../lifecycle/types.js";
+import {
+  type ChunkId,
+  type FileId,
+  identityToString,
+  type Project,
+  type ProjectId,
+} from "../models.js";
 import type {
   ChunkInsert,
   EmbeddedChunk,
@@ -21,6 +28,22 @@ import type {
 import { mapWithConcurrency } from "./concurrency.js";
 
 export type ChunkerFn = (relPath: string, content: string) => CodeChunk[];
+
+/**
+ * The freeze guard (#594 R13): an archived project, or one with an
+ * archive / restore op in flight, takes no index writes. One primary-key
+ * read. A project with no row yet is writable.
+ */
+export function assertProjectWritable(
+  state: Pick<StateStore, "getProjectRecord">,
+  id: ProjectId,
+): void {
+  const rec = state.getProjectRecord(id);
+  if (rec === null) return;
+  if (rec.lifecycle === "archived" || rec.lifecycleOp !== null) {
+    throw new ProjectFrozenError(rec.id, rec.name, rec.lifecycle, rec.lifecycleOp);
+  }
+}
 export type FilterFactory = (project: Project) => ProjectFilter;
 
 export type FileIndexResult =
@@ -124,6 +147,7 @@ export class ProjectIndexer {
       trustStat?: boolean;
     } = {},
   ): Promise<IndexSummary> {
+    assertProjectWritable(this.state, project.id);
     // Indexing implies activation: if the caller is invoking indexProject,
     // the project should appear in the active inventory bucket so future
     // daemon runs include it. Preserves active=true for projects that were
@@ -210,6 +234,7 @@ export class ProjectIndexer {
       trustStat?: boolean;
     } = {},
   ): Promise<FileIndexResult> {
+    assertProjectWritable(this.state, project.id);
     const rel = relative(resolve(project.root), resolve(absPath));
     if (rel.startsWith("..")) {
       return { kind: "error", relPath: absPath, error: "outside-project" };
@@ -271,7 +296,11 @@ export class ProjectIndexer {
   }
 
   async deleteFile(project: Project, relPath: string): Promise<void> {
+    assertProjectWritable(this.state, project.id);
     await this.vectors.deleteFileChunks(project.id, relPath);
+    // Re-check after the await (#594). Refusing here leaves the rows
+    // without vectors, which an archive marks for re-embedding (A4).
+    assertProjectWritable(this.state, project.id);
     this.state.deleteFile(project.id, relPath);
     try {
       this.afterFileDeleted({ project, fileId: fileIdFor(project, relPath), relPath });
@@ -466,6 +495,9 @@ export class ProjectIndexer {
     // alternative (vectors first) could leave orphan vectors invisible
     // to reconciliation. See #188, #193.
     await this.fileWriteMutex.runExclusive(fileId, async () => {
+      // Re-check after the embedding await (#594): an archive or restore
+      // that started meanwhile must not see this file's rows change.
+      assertProjectWritable(this.state, project.id);
       this.state.replaceChunks(fileId, chunkInserts);
       await this.vectors.deleteFileChunks(project.id, relPath);
       await this.vectors.upsertChunks(embedded);

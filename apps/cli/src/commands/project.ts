@@ -8,6 +8,7 @@
 
 import {
   DaemonHttpError,
+  deleteArchiveFiles,
   type IndexSummary,
   type Project,
   purgeProjectVectors,
@@ -139,6 +140,11 @@ async function runRebuild(runtime: Runtime, project: Project): Promise<IndexSumm
   // resume with priority. Keeps the project row alive so the
   // marker survives.
   runtime.state.upsertProjectWithActive(project, true);
+  // An archived project rebuilds from disk (#594): drop its archive and
+  // un-archive the row, or the indexer's freeze guard refuses the pass.
+  // No daemon runs here, so no archive or restore can be in flight.
+  deleteArchiveFiles(runtime.config.paths, project.id);
+  runtime.state.discardArchiveState(project.id, new Date());
   runtime.state.markProjectRebuildPending(project.id);
   await runtime.vectors.deleteProjectChunks(project.id);
   runtime.state.purgeProjectContents(project.id);
@@ -311,6 +317,7 @@ export function registerProjectMaintenance(program: Command): void {
             project.id,
           );
           runtime.state.deleteProject(project.id);
+          deleteArchiveFiles(runtime.config.paths, project.id); // #594 R17
           console.error(`[loctx purge] cleared ${project.name} (${project.root}).`);
         },
       });

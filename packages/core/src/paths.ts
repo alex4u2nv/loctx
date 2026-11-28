@@ -22,6 +22,8 @@ export interface StoragePaths {
   readonly vectorDir: string;
   readonly stateDb: string;
   readonly logsDir: string;
+  /** Project archives (#594): `<projectId>.loctxarc` plus their temp files. */
+  readonly archiveDir: string;
 }
 
 function envOverride(key: string): string | undefined {
@@ -38,6 +40,7 @@ export function defaultPaths(): StoragePaths {
     vectorDir: join(dataDir, "vectors"),
     stateDb: join(dataDir, "state.sqlite3"),
     logsDir: join(dataDir, "logs"),
+    archiveDir: join(dataDir, "archives"),
   };
 }
 
@@ -59,7 +62,13 @@ export function pathOrigin(): PathOrigin {
 
 /** Create all storage directories if missing. Idempotent. */
 export function ensurePaths(paths: StoragePaths): void {
-  for (const dir of [paths.dataDir, paths.configDir, paths.vectorDir, paths.logsDir]) {
+  for (const dir of [
+    paths.dataDir,
+    paths.configDir,
+    paths.vectorDir,
+    paths.logsDir,
+    paths.archiveDir,
+  ]) {
     mkdirSync(dir, { recursive: true });
   }
 }

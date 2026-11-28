@@ -2,10 +2,10 @@
  * SQLite-backed state for projects, files, chunks, and collection identity.
  */
 
-import { mkdirSync, statfsSync, statSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import Database from "better-sqlite3";
-import type { LifecycleState } from "../lifecycle/types.js";
+import type { LifecycleState, PersistedLifecycleOp } from "../lifecycle/types.js";
 import {
   type AnalyzerMetadata,
   analyzerMetadataFromJson,
@@ -21,6 +21,8 @@ import {
 } from "../models.js";
 import { loadQueries } from "../sql/loader.js";
 import type { UsageDelta, UsageStatRow } from "../usage.js";
+import { freeDiskBytes } from "./disk.js";
+import { StateArchive } from "./state-archive.js";
 import {
   type ChunkRow,
   chunkStateFromRow,
@@ -232,6 +234,8 @@ export interface StateMaintenanceResult {
 export class StateStore {
   private readonly db: Database.Database;
   private readonly stmts = new Map<string, Database.Statement>();
+  /** Archive payload operations on this connection (#594). */
+  readonly archive: StateArchive;
 
   constructor(public readonly path: string) {
     mkdirSync(dirname(path), { recursive: true });
@@ -243,6 +247,7 @@ export class StateStore {
     );
     this.db.exec(QUERIES["pragma_synchronous_normal"] ?? "PRAGMA synchronous = NORMAL");
     this.migrate();
+    this.archive = new StateArchive(this.db);
   }
 
   close(): void {
@@ -419,8 +424,7 @@ export class StateStore {
     const live = (pages - free) * pageSize;
     const freeBytes = free * pageSize;
     const required = Math.max(live, 2 * live - freeBytes) + MIGRATION_HEADROOM_SLACK_BYTES;
-    const fs = statfsSync(dirname(this.path));
-    const available = Number(fs.bavail) * Number(fs.bsize);
+    const available = freeDiskBytes(dirname(this.path));
     if (available >= required) return;
     const mib = (n: number): string => `${Math.ceil(n / (1024 * 1024))} MiB`;
     throw new MigrationHeadroomError(
@@ -504,6 +508,46 @@ export class StateStore {
   /** Set the lifecycle state and stamp when it changed (#593 onward). */
   setProjectLifecycle(id: ProjectId, lifecycle: LifecycleState, at: Date): boolean {
     return this.write("set_project_lifecycle", [lifecycle, at.toISOString(), id]).changes > 0;
+  }
+
+  // ---- archive / restore bookkeeping (#594) ---------------------------
+
+  /** Persist (or clear, with null) the in-flight archive / restore op. */
+  setLifecycleOp(id: ProjectId, op: PersistedLifecycleOp | null): boolean {
+    return this.write("set_project_lifecycle_op", [op, id]).changes > 0;
+  }
+
+  /** Archive commit point (A6): archived, with the archive's size; the op stays set. */
+  commitArchive(id: ProjectId, at: Date, archiveBytes: number): void {
+    this.archive.durably(() =>
+      this.write("commit_project_archive", [at.toISOString(), archiveBytes, id]),
+    );
+  }
+
+  /** Restore fallback (R8): awake, op cleared, re-index from disk pending. */
+  fallbackRestore(id: ProjectId, at: Date): void {
+    this.write("fallback_project_restore", [{ at: at.toISOString(), id }]);
+  }
+
+  /**
+   * Un-archive without restoring (purge, rebuild): awake, op and
+   * archive size cleared. No-op for a project that is neither archived
+   * nor mid-op. Returns whether a row changed.
+   */
+  discardArchiveState(id: ProjectId, at: Date): boolean {
+    return this.write("discard_project_archive", [at.toISOString(), id]).changes > 0;
+  }
+
+  /** Records with a persisted archive / restore op, for boot recovery. */
+  listArchivingOrRestoring(): ReadonlyArray<ProjectRecord> {
+    return this.listProjects().filter((r) => r.lifecycleOp !== null);
+  }
+
+  /** Live `files` and `chunks` row counts for one project. */
+  countProjectRows(id: ProjectId): { readonly files: number; readonly chunks: number } {
+    const files = this.readOne<{ n: number }>("count_project_files", [id]);
+    const chunks = this.readOne<{ n: number }>("count_project_chunks", [id]);
+    return { files: Number(files?.n ?? 0), chunks: Number(chunks?.n ?? 0) };
   }
 
   setProjectPinned(id: ProjectId, pinned: boolean): boolean {

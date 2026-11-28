@@ -11,6 +11,7 @@ import {
   inventoryProjects,
   makeProject,
   type Project,
+  ProjectFrozenError,
   readActiveDaemon,
   scoreProjectHealth,
 } from "@loctx/core";
@@ -87,9 +88,17 @@ export function registerIndexingCommands(program: Command): void {
           // looked indistinguishable from a hang. Throttle progress to
           // one line every 2s — enough to confirm forward motion, not
           // enough to drown out the summary line in CI logs.
-          const summary = await runtime.indexer.indexProject(project, {
-            onProgress: makeProgressLogger(),
-          });
+          let summary: Awaited<ReturnType<typeof runtime.indexer.indexProject>>;
+          try {
+            summary = await runtime.indexer.indexProject(project, {
+              onProgress: makeProgressLogger(),
+            });
+          } catch (err) {
+            // Archived or mid archive / restore (#594 R13).
+            if (!(err instanceof ProjectFrozenError)) throw err;
+            console.log(`  skipped: ${err.message}`);
+            continue;
+          }
           console.log(
             `  indexed=${summary.indexed} skipped=${summary.skipped} ` +
               `failed=${summary.failed} (${summary.elapsedSeconds.toFixed(2)}s)`,

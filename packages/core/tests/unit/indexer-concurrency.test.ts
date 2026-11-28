@@ -18,6 +18,7 @@ import { chmodSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ProjectIndexer } from "../../src/indexing/indexer.js";
+import { ProjectFrozenError } from "../../src/lifecycle/types.js";
 import type { Project } from "../../src/models.js";
 import type { StateStore, VectorStore } from "../../src/storage/index.js";
 import { type IndexerFixture, makeIndexerFixture } from "../helpers/indexer-fixture.js";
@@ -182,4 +183,27 @@ describe("ProjectIndexer concurrent persist (#188, #193)", () => {
     const totalChunks = files.reduce((n, f) => n + state.listChunks(f.fileId).length, 0);
     expect(await vectors.count()).toBe(totalChunks);
   });
+});
+
+describe("ProjectIndexer freeze guard (#594 R13)", () => {
+  for (const frozen of ["archived", "op"] as const) {
+    it(`indexProject, indexFile and deleteFile throw ProjectFrozenError (${frozen})`, async () => {
+      writeFileSync(join(projectRoot, "src", "a.ts"), "export const a = 1;\n");
+      await indexer.indexProject(project());
+      if (frozen === "archived") state.setProjectLifecycle(project().id, "archived", new Date());
+      else state.setLifecycleOp(project().id, "archiving");
+      const chunksBefore = await vectors.count();
+
+      await expect(indexer.indexProject(project())).rejects.toBeInstanceOf(ProjectFrozenError);
+      writeFileSync(join(projectRoot, "src", "a.ts"), "export const a = 2;\n");
+      await expect(
+        indexer.indexFile(project(), join(projectRoot, "src", "a.ts")),
+      ).rejects.toBeInstanceOf(ProjectFrozenError);
+      await expect(indexer.deleteFile(project(), "src/a.ts")).rejects.toBeInstanceOf(
+        ProjectFrozenError,
+      );
+      expect(state.listFiles(project().id)).toHaveLength(1);
+      expect(await vectors.count()).toBe(chunksBefore);
+    });
+  }
 });

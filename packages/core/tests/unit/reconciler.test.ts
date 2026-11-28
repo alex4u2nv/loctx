@@ -273,3 +273,31 @@ describe("Reconciler batch serialization (#593 R11)", () => {
     expect(serial.status().running).toBe(false);
   });
 });
+
+describe("Reconciler freeze guard (#594 R13)", () => {
+  it("reconcileProject returns a zero summary for a frozen project; reconcileAll continues past it", async () => {
+    writeFileSync(join(projectRoot, "src", "auth.ts"), "export function authenticate() {}\n");
+    const otherRoot = join(f.tmp, "other");
+    mkdirSync(join(otherRoot, ".git"), { recursive: true });
+    mkdirSync(join(otherRoot, "src"), { recursive: true });
+    writeFileSync(join(otherRoot, "src", "limit.ts"), "export function limit() {}\n");
+    const other = Object.freeze({ id: projectId("other-1"), name: "other", root: otherRoot });
+    await reconciler.reconcileProject(makeProject());
+    state.setProjectLifecycle(makeProject().id, "archived", new Date());
+    const stampedBefore = state.getProjectRecord(makeProject().id)?.lastReconciledAt;
+    rmSync(join(projectRoot, "src", "auth.ts")); // would be pruned if walked
+
+    const [frozen, next] = await reconciler.reconcileAll([makeProject(), other]);
+    expect(frozen).toMatchObject({ pruned: 0, reindexed: 0, skipped: 0, failed: 0 });
+    expect(state.listFiles(makeProject().id)).toHaveLength(1);
+    expect(state.getProjectRecord(makeProject().id)?.lastReconciledAt).toBe(stampedBefore);
+    expect(next?.reindexed).toBe(1);
+
+    state.setProjectLifecycle(makeProject().id, "awake", new Date());
+    state.setLifecycleOp(makeProject().id, "restoring");
+    expect(await reconciler.reconcileProject(makeProject())).toMatchObject({
+      pruned: 0,
+      reindexed: 0,
+    });
+  });
+});

@@ -20,6 +20,7 @@ export function stubRuntime(overrides: Partial<Runtime> = {}): Runtime {
         vectorDir: "/data/vectors",
         stateDb: "/data/state.sqlite3",
         logsDir: "/data/logs",
+        archiveDir: "/data/archives",
       },
       embedding: { provider: "fake", model: "hash", normalize: true },
       watcher: { debounceMs: 300 },
