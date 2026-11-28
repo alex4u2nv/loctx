@@ -14,6 +14,7 @@ import {
   buildRuntime,
   makeProject,
   type ProjectId,
+  type ProjectLifecycle,
   type Runtime,
   WatcherRegistry,
 } from "@loctx/core";
@@ -45,6 +46,7 @@ function lifecycleApp(
   options: {
     tracker?: RebuildTracker;
     getRuntime?: () => Promise<Runtime>;
+    lifecycle?: ProjectLifecycle;
   } = {},
 ): { app: Hono; tracker: RebuildTracker } {
   const tracker = options.tracker ?? createRebuildTracker();
@@ -57,6 +59,7 @@ function lifecycleApp(
     undefined,
     options.getRuntime ?? (async () => runtime),
     tracker,
+    options.lifecycle,
   );
   return { app, tracker };
 }
@@ -134,6 +137,64 @@ describe("POST /api/projects/activate activity (#592)", () => {
     expect((await postJson(app, "/api/projects/activate", { path: demoRoot })).status).toBe(200);
     expect(touches).toEqual([{ projectId: demoId, source: "user" }]);
     expect(order).toEqual(["upsert", "touch"]);
+  });
+});
+
+describe("POST /api/projects/activate on a sleeping project (#593)", () => {
+  function sleepingParts(indexed: string[], lifecycleWrites: string[]) {
+    return {
+      state: {
+        getProjectRecord: () => ({ lifecycle: "sleeping" }),
+        setProjectLifecycle: (_id: string, lifecycle: string) => {
+          lifecycleWrites.push(lifecycle);
+          return true;
+        },
+      } as unknown as Partial<Runtime["state"]>,
+      indexer: {
+        indexProject: (async (p: { id: string; name: string; root: string }) => {
+          indexed.push(p.id);
+          return {
+            project: p,
+            indexed: 0,
+            skipped: 0,
+            failed: 0,
+            elapsedSeconds: 0,
+            failures: [],
+            total: 0,
+          };
+        }) as unknown as Runtime["indexer"]["indexProject"],
+      },
+    };
+  }
+
+  it("wakes through the lifecycle with reason user and starts no second index pass", async () => {
+    const indexed: string[] = [];
+    const writes: string[] = [];
+    const wakes: Array<{ id: string; reason: string }> = [];
+    const lifecycle = {
+      wake: async (id: string, opts: { reason: string }) => {
+        wakes.push({ id, reason: opts.reason });
+        return {};
+      },
+    } as unknown as ProjectLifecycle;
+    const { app, tracker } = lifecycleApp(sleepingParts(indexed, writes), { lifecycle });
+
+    const { status, body } = await postJson(app, "/api/projects/activate", { path: demoRoot });
+    expect(status).toBe(200);
+    expect((body as { ok: boolean }).ok).toBe(true);
+    expect(wakes).toEqual([{ id: demoId, reason: "user" }]);
+    expect(indexed).toEqual([]);
+    expect(writes).toEqual([]); // the wake owns the state flip
+    expect(tracker.snapshot().get(demoId)).toBeUndefined();
+  });
+
+  it("without a lifecycle service, sets the row awake and activates as before", async () => {
+    const indexed: string[] = [];
+    const writes: string[] = [];
+    const { app } = lifecycleApp(sleepingParts(indexed, writes));
+    expect((await postJson(app, "/api/projects/activate", { path: demoRoot })).status).toBe(200);
+    expect(writes).toEqual(["awake"]);
+    await vi.waitFor(() => expect(indexed).toEqual([demoId]));
   });
 });
 

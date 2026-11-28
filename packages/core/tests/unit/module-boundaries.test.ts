@@ -13,16 +13,29 @@
  *     importing back into the container, the wiring becomes a cycle
  *     that only manifests at runtime (in load order) and is easy to
  *     miss in review.
+ *
+ * #593 (R16):
+ *   - nothing under `src/` imports the apps (`@loctx/cli`, `@loctx/web`,
+ *     `@loctx/mcp`); daemon-only pieces reach core as injected ports.
+ *   - `lifecycle/*` must never import `container.ts`.
  */
 
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-const ANALYZERS_DIR = join(__dirname, "..", "..", "src", "analyzers");
+const SRC_DIR = join(__dirname, "..", "..", "src");
+const ANALYZERS_DIR = join(SRC_DIR, "analyzers");
+const LIFECYCLE_DIR = join(SRC_DIR, "lifecycle");
 
 function tsFilesIn(dir: string): string[] {
   return readdirSync(dir)
+    .filter((f) => f.endsWith(".ts"))
+    .map((f) => join(dir, f));
+}
+
+function tsFilesUnder(dir: string): string[] {
+  return readdirSync(dir, { recursive: true, encoding: "utf-8" })
     .filter((f) => f.endsWith(".ts"))
     .map((f) => join(dir, f));
 }
@@ -41,5 +54,25 @@ describe("module boundaries", () => {
       }
     }
     expect(offenders).toEqual([]);
+  });
+
+  it("nothing under src/ imports @loctx/cli, @loctx/web or @loctx/mcp (#593 R16)", () => {
+    const offenders = tsFilesUnder(SRC_DIR).filter((file) =>
+      /from\s+['"]@loctx\/(?:cli|web|mcp)(?:\/[^'"]*)?['"]/.test(readFileSync(file, "utf-8")),
+    );
+    expect(offenders).toEqual([]);
+  });
+
+  it("lifecycle/* must not import container.ts (#593 R16)", () => {
+    const offenders = tsFilesIn(LIFECYCLE_DIR).filter((file) =>
+      /from\s+['"]\.\.\/(?:[^'"]*\/)?container(?:\.js)?['"]/.test(readFileSync(file, "utf-8")),
+    );
+    expect(offenders).toEqual([]);
+  });
+
+  it("the scans see the files they guard", () => {
+    // Guard against a moved directory turning both checks vacuous.
+    expect(tsFilesIn(LIFECYCLE_DIR).some((f) => f.endsWith("service.ts"))).toBe(true);
+    expect(tsFilesUnder(SRC_DIR).some((f) => f.endsWith(join("watcher", "attach.ts")))).toBe(true);
   });
 });

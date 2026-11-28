@@ -6,6 +6,7 @@
 
 import { statSync } from "node:fs";
 import type { MarkerKind, WorkspaceDiscovery } from "./discovery.js";
+import type { LifecycleState } from "./lifecycle/types.js";
 import type { Project } from "./models.js";
 import type { StateStore } from "./storage/state.js";
 
@@ -33,6 +34,9 @@ export interface ActiveProject {
    * absorbed into this parent project (#286). Empty when none.
    */
   readonly absorbedMarkers: ReadonlyArray<AbsorbedMarker>;
+  /** Copied from the state row (#593). */
+  readonly lifecycle: LifecycleState;
+  readonly pinned: boolean;
 }
 
 /**
@@ -104,6 +108,8 @@ export function inventoryProjects(
         marker: hit.marker,
         markerKind: hit.markerKind,
         absorbedMarkers: discovery.findAbsorbedMarkers(hit.project.root),
+        lifecycle: r.lifecycle,
+        pinned: r.pinned,
       });
     } else {
       inactive.push({

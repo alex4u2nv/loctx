@@ -14,6 +14,7 @@ import {
   buildRuntime,
   type Config,
   loadConfig,
+  type ProjectLifecycle,
   type Runtime,
   type WatcherRegistry,
 } from "@loctx/core";
@@ -39,6 +40,11 @@ export interface CreateWebAppOptions {
    * started with --no-watch.
    */
   readonly watcherRegistry?: WatcherRegistry;
+  /**
+   * The daemon's lifecycle service (#593). Activating a sleeping
+   * project wakes it through this. Omitted by test harnesses.
+   */
+  readonly lifecycle?: ProjectLifecycle;
   /**
    * Absolute path to the built SPA directory (`dist/client`). When set, we
    * serve static files and SPA fallback. When omitted, only /api and /mcp
@@ -106,7 +112,7 @@ export function createWebApp(opts: CreateWebAppOptions): Hono {
     return lazyRuntime;
   };
 
-  mountApi(app, opts.config, getRuntime, opts.watcherRegistry, opts.onConfigWrite);
+  mountApi(app, opts.config, getRuntime, opts.watcherRegistry, opts.onConfigWrite, opts.lifecycle);
   mountMcp(app, getRuntime, opts.onConfigWrite);
 
   // OAuth discovery probes — Claude Code's MCP HTTP client (and others

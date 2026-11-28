@@ -1,6 +1,6 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProjectIndexer } from "../../src/indexing/indexer.js";
 import { Reconciler } from "../../src/indexing/reconciler.js";
 import { type Project, projectId } from "../../src/models.js";
@@ -205,5 +205,71 @@ describe("Reconciler (#14)", () => {
     expect(summaries.every((s) => s.elapsedSeconds >= 0)).toBe(true);
     const recorded = state.listProjects();
     expect(recorded.every((p) => p.lastReconciledAt !== null)).toBe(true);
+  });
+});
+
+describe("Reconciler batch serialization (#593 R11)", () => {
+  it("overlapping reconcileAll calls run in call order; status() describes one batch at a time", async () => {
+    // Stub indexer: each indexProject parks until the test releases it.
+    const gates = new Map<string, () => void>();
+    const started: string[] = [];
+    const parking: ProjectIndexer = {
+      deleteFile: async () => undefined,
+      reevaluateFilter: async () => ({ checked: 0, pruned: 0, prunedRelPaths: [] }),
+      indexProject: (p: Project) => {
+        started.push(p.id);
+        return new Promise((resolve) => {
+          gates.set(p.id, () =>
+            resolve({
+              project: p,
+              indexed: 0,
+              skipped: 0,
+              failed: 0,
+              elapsedSeconds: 0,
+              failures: [],
+              total: 0,
+            }),
+          );
+        });
+      },
+    } as unknown as ProjectIndexer;
+    const serial = new Reconciler(state, parking);
+    const p = (id: string): Project => Object.freeze({ id: projectId(id), name: id, root: "/x" });
+
+    const periodic = serial.reconcileAll([p("a"), p("b"), p("c")]);
+    const wake = serial.reconcileAll([p("w")], { trustStat: true });
+
+    await vi.waitFor(() => expect(started).toEqual(["a"]));
+    expect(serial.status()).toMatchObject({ running: true, total: 3, completed: 0 });
+    gates.get("a")?.();
+    await vi.waitFor(() => expect(started).toEqual(["a", "b"]));
+    gates.get("b")?.();
+    await vi.waitFor(() => expect(started).toEqual(["a", "b", "c"]));
+    // The queued one-project batch has not touched the live status.
+    expect(serial.status()).toMatchObject({ running: true, total: 3, completed: 2 });
+    gates.get("c")?.();
+    expect((await periodic).map((s) => s.project.id)).toEqual(["a", "b", "c"]);
+
+    await vi.waitFor(() => expect(started).toEqual(["a", "b", "c", "w"]));
+    expect(serial.status()).toMatchObject({ running: true, total: 1, completed: 0 });
+    gates.get("w")?.();
+    expect((await wake).map((s) => s.project.id)).toEqual(["w"]);
+    expect(serial.status()).toMatchObject({ running: false });
+  });
+
+  it("a failing batch does not block the next one", async () => {
+    const failing: ProjectIndexer = {
+      deleteFile: async () => undefined,
+      reevaluateFilter: async () => {
+        throw new Error("boom");
+      },
+    } as unknown as ProjectIndexer;
+    const serial = new Reconciler(state, failing);
+    const p: Project = Object.freeze({ id: projectId("a"), name: "a", root: "/x" });
+    const first = serial.reconcileAll([p]);
+    const second = serial.reconcileAll([]);
+    await expect(first).rejects.toThrow("boom");
+    await expect(second).resolves.toEqual([]);
+    expect(serial.status().running).toBe(false);
   });
 });

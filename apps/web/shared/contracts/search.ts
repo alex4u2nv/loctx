@@ -2,7 +2,7 @@
  * search contracts (split from the 687-line contracts.ts, #542).
  */
 
-import type { SearchResult } from "@loctx/core";
+import type { LifecycleNotice, SearchResult } from "@loctx/core";
 import type { IndexHealth } from "@loctx/mcp";
 
 export interface SearchRequestBody {
@@ -42,6 +42,8 @@ export interface SearchPayload {
   };
   readonly results: ReadonlyArray<SearchHit>;
   readonly warnings: ReadonlyArray<string>;
+  /** Projects whose results may be stale (#593); see `SearchResponse.lifecycle`. */
+  readonly lifecycle: ReadonlyArray<LifecycleNotice>;
   /**
    * Same liveness signal the MCP tools carry (#43): search results may
    * be partial while the daemon is mid-reconcile. Optional/additive

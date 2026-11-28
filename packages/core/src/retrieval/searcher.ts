@@ -22,6 +22,7 @@ import type { RetrievalConfig } from "../config.js";
 import type { WorkspaceDiscovery } from "../discovery.js";
 import type { EmbeddingProvider } from "../embeddings/index.js";
 import { noteScopedUse, type ProjectActivity } from "../lifecycle/activity.js";
+import { type LifecycleNotice, lifecycleNotices } from "../lifecycle/notices.js";
 import type { AnalyzerMetadata, FileId, Project, ProjectId } from "../models.js";
 import type { LexicalMatch, StateStore, VectorMatch, VectorStore } from "../storage/index.js";
 import {
@@ -194,6 +195,12 @@ export interface SearchResponse {
   readonly resolvedScope: ResolvedScope;
   readonly results: ReadonlyArray<SearchResult>;
   readonly warnings: ReadonlyArray<string>;
+  /**
+   * Projects whose results may be stale (#593): the scoped project when
+   * it is not awake, and for `mode: "all"` each sleeping project that
+   * contributed a result. At most 20.
+   */
+  readonly lifecycle: ReadonlyArray<LifecycleNotice>;
 }
 
 export class SearcherError extends Error {}
@@ -231,6 +238,11 @@ export class WorkspaceSearcher {
     const limit = Math.max(1, request.limit ?? 10);
     const warnings: string[] = [];
     const scope = this.resolveScope(request, warnings);
+    // Lifecycle snapshot for the notices (#593), taken BEFORE the touch
+    // below: in the daemon that touch starts a wake-on-use whose first
+    // step marks the row awake, and this search is still served from the
+    // index as it was while the project slept.
+    const records = this.state.listProjects();
     // Scoped (project/subtree) searches are use of that project; a
     // workspace-wide search is not (#592 R9, R10).
     noteScopedUse(this.activity, scope, "search");
@@ -360,6 +372,7 @@ export class WorkspaceSearcher {
       resolvedScope: scope,
       results: Object.freeze(finalResults),
       warnings: Object.freeze(warnings),
+      lifecycle: lifecycleNotices(records, scope, new Set(finalResults.map((r) => r.projectId))),
     });
   }
 

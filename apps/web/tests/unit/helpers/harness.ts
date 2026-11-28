@@ -92,6 +92,8 @@ export function fakeRuntime(parts: FakeRuntimeParts = {}): Runtime {
       // the fake without every test stubbing the full mutation surface.
       upsertProjectWithActive: () => undefined,
       setProjectActive: () => true,
+      getProjectRecord: () => null,
+      setProjectLifecycle: () => true,
       markProjectRebuildPending: () => undefined,
       clearProjectRebuildPending: () => undefined,
       markProjectReconciled: () => undefined,
@@ -129,6 +131,7 @@ function emptySearchResponse() {
     resolvedScope: { mode: "all", project: null, relPrefix: null, inputPath: null },
     results: [],
     warnings: [],
+    lifecycle: [],
   } as unknown as Awaited<ReturnType<Runtime["searcher"]["search"]>>;
 }
 

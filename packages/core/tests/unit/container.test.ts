@@ -17,14 +17,22 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { HEALTH_VERSION } from "../../src/analyzers/health-score.js";
 import { LIZARD_VERSION, parseLizardCsv } from "../../src/analyzers/lizard.js";
 import { DEFAULT_QUALITY_THRESHOLDS } from "../../src/analyzers/quality.js";
 import type { AnalyzerConfig } from "../../src/config.js";
 import { loadConfig } from "../../src/config.js";
-import { ANALYZERS, buildRuntime, ToolProbeCache } from "../../src/container.js";
+import {
+  ANALYZERS,
+  backfillProjects,
+  buildRuntime,
+  healthBackfillTargets,
+  ToolProbeCache,
+} from "../../src/container.js";
 import { fileIdFor } from "../../src/discovery.js";
-import { projectId } from "../../src/models.js";
+import { type Project, projectId } from "../../src/models.js";
 import { setAllowedOutboundReasons } from "../../src/network.js";
+import { StateStore } from "../../src/storage/state.js";
 import { markModelTrusted } from "../../src/trusted-models.js";
 import { watcherBus } from "../../src/watcher/index.js";
 import { makeTestConfig } from "../helpers/config.js";
@@ -260,6 +268,85 @@ describe("backfillAnalyzers background flag (#590)", () => {
     try {
       expect(await runtime.backgroundGate.allow("periodic reconcile")).toBe(true);
       expect(runtime.backgroundGate.deferringNow()).toBe(false);
+    } finally {
+      await runtime.close();
+    }
+  });
+});
+
+describe("background work skips sleeping and deactivated projects (#593 R12)", () => {
+  function seedProjects(state: StateStore): { awake: Project; sleepy: Project; idle: Project } {
+    const awake = { id: projectId("awake-1"), name: "awake", root: join(tmp, "awake") };
+    const sleepy = { id: projectId("sleepy-1"), name: "sleepy", root: join(tmp, "sleepy") };
+    const idle = { id: projectId("idle-1"), name: "idle", root: join(tmp, "idle") };
+    state.upsertProjectWithActive(awake, true);
+    state.upsertProjectWithActive(sleepy, true);
+    state.upsertProjectWithActive(idle, false);
+    state.setProjectLifecycle(sleepy.id, "sleeping", new Date());
+    return { awake, sleepy, idle };
+  }
+
+  it("backfillProjects keeps opted-in awake rows and honours projectIds", () => {
+    const state = new StateStore(join(tmp, "state.sqlite3"));
+    try {
+      const { awake, sleepy } = seedProjects(state);
+      const ids = (rows: ReadonlyArray<{ id: string }>) => rows.map((r) => r.id);
+      expect(ids(backfillProjects(state))).toEqual([awake.id]);
+      expect(ids(backfillProjects(state, [awake.id]))).toEqual([awake.id]);
+      expect(ids(backfillProjects(state, [sleepy.id]))).toEqual([]);
+      expect(ids(backfillProjects(state, []))).toEqual([]);
+    } finally {
+      state.close();
+    }
+  });
+
+  it("boot health backfill does not schedule a sleeping or deactivated project", () => {
+    const state = new StateStore(join(tmp, "state.sqlite3"));
+    try {
+      const { awake } = seedProjects(state);
+      expect(healthBackfillTargets(state).map((p) => p.id)).toEqual([awake.id]);
+      // A current snapshot takes the awake project off the list too.
+      state.recordProjectHealth({
+        projectId: awake.id,
+        computedAt: new Date().toISOString(),
+        version: HEALTH_VERSION,
+        score: 90,
+        grade: "A",
+        payloadJson: "{}",
+      });
+      expect(healthBackfillTargets(state)).toEqual([]);
+    } finally {
+      state.close();
+    }
+  });
+
+  it("runtime.backfillAnalyzers walks only awake projects, narrowed by projectIds", async () => {
+    const workspace = join(tmp, "ws");
+    const mk = (name: string): Project => {
+      const root = join(workspace, name);
+      mkdirSync(join(root, "src"), { recursive: true });
+      mkdirSync(join(root, ".git"), { recursive: true });
+      writeFileSync(join(root, "src", `${name}.ts`), `export const ${name} = "${name}";\n`);
+      return Object.freeze({ id: projectId(`${name}-1`), name, root });
+    };
+    const config = makeTestConfig(workspace, join(tmp, "data"), {
+      analyzers: semgrepOnlyAnalyzers({ ruleDirs: [], registryConfig: "p/default" }),
+    });
+    const runtime = await buildRuntime(config);
+    try {
+      const [alpha, beta, gamma] = [mk("alpha"), mk("beta"), mk("gamma")];
+      for (const p of [alpha, beta, gamma]) await runtime.indexer.indexProject(p);
+      runtime.state.setProjectLifecycle(beta.id, "sleeping", new Date());
+      runtime.state.setProjectActive(gamma.id, false);
+      runtime.tools.seed(MISSING_SEMGREP, true);
+      const walked = vi.spyOn(runtime.state, "listFilesMissingEnrichment");
+
+      await runtime.backfillAnalyzers(["semgrep"], { projectIds: [beta.id, gamma.id] });
+      expect(walked).not.toHaveBeenCalled();
+
+      expect((await runtime.backfillAnalyzers(["semgrep"])).enqueued).toBe(1);
+      expect(walked.mock.calls.map(([id]) => id)).toEqual([alpha.id]);
+      await runtime.enrichments.drainAll();
     } finally {
       await runtime.close();
     }

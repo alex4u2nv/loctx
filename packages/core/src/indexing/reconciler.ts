@@ -25,7 +25,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Project } from "../models.js";
 import type { StateStore } from "../storage/state.js";
-import { mapWithConcurrency } from "./concurrency.js";
+import { AsyncMutex, mapWithConcurrency } from "./concurrency.js";
 import type { ProjectIndexer } from "./indexer.js";
 
 export interface ReconciliationSummary {
@@ -112,6 +112,12 @@ export class Reconciler {
   private _total = 0;
   private _currentProjectIndexed: number | null = null;
   private _currentProjectTotal: number | null = null;
+  /**
+   * Serializes whole `reconcileAll` batches (#593): a wake's one-project
+   * pass and a periodic pass would otherwise overwrite each other's live
+   * status fields. Calls queue in call order.
+   */
+  private readonly batchMutex = new AsyncMutex();
 
   constructor(
     private readonly state: StateStore,
@@ -206,9 +212,22 @@ export class Reconciler {
     });
   }
 
-  async reconcileAll(
+  /**
+   * Reconcile a batch of projects. Overlapping calls run one after
+   * another in call order (#593), so `status()` always describes exactly
+   * one batch; a queued call does not touch the live status until its
+   * turn.
+   */
+  reconcileAll(
     projects: ReadonlyArray<Project>,
     options: { concurrency?: number; trustStat?: boolean } = {},
+  ): Promise<ReadonlyArray<ReconciliationSummary>> {
+    return this.batchMutex.runExclusive(() => this.runBatch(projects, options));
+  }
+
+  private async runBatch(
+    projects: ReadonlyArray<Project>,
+    options: { concurrency?: number; trustStat?: boolean },
   ): Promise<ReadonlyArray<ReconciliationSummary>> {
     // Live status: flip running=true for the duration so /api/status can
     // tell the UI that search results may be incomplete during the pass.

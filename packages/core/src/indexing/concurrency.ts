@@ -46,3 +46,24 @@ export async function mapWithConcurrency<T, R>(
   await Promise.all(Array.from({ length: Math.max(1, concurrency) }, () => worker()));
   return { results, aborted };
 }
+
+/**
+ * Minimal FIFO mutex. `runExclusive(fn)` queues `fn` after every prior
+ * call's settlement so they run strictly serially. Failures are
+ * isolated — the chain advances on both resolve and reject so a single
+ * write rejection doesn't deadlock everything behind it. Shared by the
+ * vector store's writer and the reconciler's batch serialization (#593).
+ */
+export class AsyncMutex {
+  private chain: Promise<unknown> = Promise.resolve();
+
+  runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const result = this.chain.then(fn);
+    // Continue the chain regardless of outcome.
+    this.chain = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+}

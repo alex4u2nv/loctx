@@ -84,6 +84,7 @@ import {
   createVectorStore,
   type FileEnrichmentRow,
   type ProjectHealthSnapshot,
+  type ProjectRecord,
   StateStore,
   type VectorStore,
 } from "./storage/index.js";
@@ -102,6 +103,47 @@ export interface MaintenanceStatus {
   readonly lastRunAt: string | null;
   /** Bytes reclaimed by the last completed pass; null until one completes. */
   readonly lastFreedBytes: number | null;
+}
+
+export interface BackfillOptions {
+  /** Tag tasks as background so the battery gate can hold them (#590). */
+  readonly background?: boolean;
+  /** Only these projects (#593); default: every opted-in, awake project. */
+  readonly projectIds?: ReadonlyArray<ProjectId>;
+}
+
+/**
+ * Projects analyzer backfill walks (#593 R12): opted in, awake, and in
+ * `projectIds` when given. Sleeping and deactivated projects get no
+ * background work.
+ */
+export function backfillProjects(
+  state: Pick<StateStore, "listProjects">,
+  projectIds?: ReadonlyArray<ProjectId>,
+): ReadonlyArray<ProjectRecord> {
+  return state
+    .listProjects()
+    .filter(
+      (p) =>
+        p.active &&
+        p.lifecycle === "awake" &&
+        (projectIds === undefined || projectIds.includes(p.id)),
+    );
+}
+
+/**
+ * Boot-time code-health backfill (#health, #593 R12): opted-in, awake
+ * projects with no snapshot, or one from an older HEALTH_VERSION.
+ */
+export function healthBackfillTargets(
+  state: Pick<StateStore, "listProjects" | "listProjectHealth">,
+): ReadonlyArray<Project> {
+  return backfillProjects(state)
+    .filter((p) => {
+      const latest = state.listProjectHealth(p.id, 1)[0];
+      return latest === undefined || latest.version !== HEALTH_VERSION;
+    })
+    .map((p) => ({ id: p.id, name: p.name, root: p.root }));
 }
 
 export interface Runtime {
@@ -136,7 +178,7 @@ export interface Runtime {
    */
   readonly backfillAnalyzers: (
     targets?: ReadonlyArray<string>,
-    options?: { readonly background?: boolean },
+    options?: BackfillOptions,
   ) => Promise<{ enqueued: number }>;
   /**
    * Battery-aware gate for deferrable background work (#590). The daemon's
@@ -786,13 +828,7 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
   // model — no snapshot, or one from an older HEALTH_VERSION — get
   // scored once the runtime is up. Same debounce as everything else and
   // unref'd, so a one-shot CLI runtime exits before it fires.
-  for (const p of state.listProjects()) {
-    if (!p.active) continue;
-    const latest = state.listProjectHealth(p.id, 1)[0];
-    if (latest === undefined || latest.version !== HEALTH_VERSION) {
-      health.schedule({ id: p.id, name: p.name, root: p.root });
-    }
-  }
+  for (const p of healthBackfillTargets(state)) health.schedule(p);
 
   return Object.freeze({
     config,
@@ -808,10 +844,7 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
     enrichments,
     tools,
     backgroundGate,
-    backfillAnalyzers: async (
-      targets?: ReadonlyArray<string>,
-      options?: { readonly background?: boolean },
-    ) => {
+    backfillAnalyzers: async (targets?: ReadonlyArray<string>, options?: BackfillOptions) => {
       if (!config.analyzers.backgroundEnabled) return { enqueued: 0 };
       const background = options?.background === true;
       // Settle a power probe first so the queue's first drain does not
@@ -832,7 +865,7 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
         }),
       );
       let enqueued = 0;
-      for (const proj of state.listProjects()) {
+      for (const proj of backfillProjects(state, options?.projectIds)) {
         const project: Project = { id: proj.id, name: proj.name, root: proj.root };
         for (const a of wanted) {
           const command = a.command(config);

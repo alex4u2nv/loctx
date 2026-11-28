@@ -14,6 +14,7 @@
 
 import { mkdirSync } from "node:fs";
 import { Field, FixedSizeList, Float32, Int32, Schema, Utf8 } from "apache-arrow";
+import { AsyncMutex } from "../indexing/concurrency.js";
 import {
   type ChunkId,
   collectionSuffix,
@@ -473,26 +474,6 @@ function toFloat32(vec: unknown): Float32Array {
     return Float32Array.from(vec as Iterable<number>);
   }
   return new Float32Array(0);
-}
-
-/**
- * Minimal FIFO mutex. `runExclusive(fn)` queues `fn` after every prior
- * call's settlement so they run strictly serially. Failures are
- * isolated — the chain advances on both resolve and reject so a single
- * write rejection doesn't deadlock everything behind it.
- */
-class AsyncMutex {
-  private chain: Promise<unknown> = Promise.resolve();
-
-  runExclusive<T>(fn: () => Promise<T>): Promise<T> {
-    const result = this.chain.then(fn);
-    // Continue the chain regardless of outcome.
-    this.chain = result.then(
-      () => undefined,
-      () => undefined,
-    );
-    return result;
-  }
 }
 
 function numberOrNull(v: unknown): number | null {

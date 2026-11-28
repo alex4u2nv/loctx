@@ -69,6 +69,7 @@ export function mountSearch(app: Hono, config: Config, getRuntime: () => Promise
           };
         }),
         warnings: [...reconcileWarnings(rt), ...response.warnings],
+        lifecycle: response.lifecycle,
         // Mirrors the MCP tools' liveness signal (#43). We ARE the
         // daemon, so reconciling is authoritative — never "unknown".
         indexHealth: {

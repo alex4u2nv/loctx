@@ -48,6 +48,24 @@ describe("inventoryProjects", () => {
     expect(inv.orphaned).toHaveLength(0);
   });
 
+  it("active entries carry lifecycle and pinned from the state row (#593)", () => {
+    const awakeRoot = join(tmp, "alpha");
+    const sleepyRoot = join(tmp, "beta");
+    fakeProjectAt(awakeRoot, "alpha");
+    fakeProjectAt(sleepyRoot, "beta");
+    const awake = makeProject(awakeRoot);
+    const sleepy = makeProject(sleepyRoot);
+    state.upsertProjectWithActive(awake, true);
+    state.upsertProjectWithActive(sleepy, true);
+    state.setProjectLifecycle(sleepy.id, "sleeping", new Date());
+    state.setProjectPinned(sleepy.id, true);
+
+    const inv = inventoryProjects(new WorkspaceDiscovery([tmp]), state);
+    const byName = new Map(inv.active.map((a) => [a.project.name, a]));
+    expect(byName.get("alpha")).toMatchObject({ lifecycle: "awake", pinned: false });
+    expect(byName.get("beta")).toMatchObject({ lifecycle: "sleeping", pinned: true });
+  });
+
   it("classifies a project with active=0 in state as inactive (known)", () => {
     const root = join(tmp, "alpha");
     fakeProjectAt(root, "alpha");

@@ -4,7 +4,7 @@
  * /api/models/download) which stream NDJSON-style OpEvent lines.
  */
 
-import type { Config, Runtime, WatcherRegistry } from "@loctx/core";
+import type { Config, ProjectLifecycle, Runtime, WatcherRegistry } from "@loctx/core";
 import type { Hono } from "hono";
 import { createRebuildTracker } from "../lib/rebuild-tracker.js";
 import { mountAgentSetup } from "./agent-setup.js";
@@ -33,13 +33,14 @@ export function mountApi(
   getRuntime: () => Promise<Runtime>,
   watcherRegistry?: WatcherRegistry,
   onConfigWrite?: () => void | Promise<void>,
+  lifecycle?: ProjectLifecycle,
 ): void {
   // Shared between /api/rebuild (writes) and /api/projects (reads). One
   // tracker per daemon process so all UIs hitting the same daemon see
   // the same rebuild progress.
   const rebuildTracker = createRebuildTracker();
   mountStatus(app, config, getRuntime);
-  mountProjects(app, config, watcherRegistry, getRuntime, rebuildTracker);
+  mountProjects(app, config, watcherRegistry, getRuntime, rebuildTracker, lifecycle);
   mountSearch(app, config, getRuntime);
   mountEvents(app);
   mountDoctor(app, config, watcherRegistry);

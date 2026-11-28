@@ -1,5 +1,11 @@
 export { AnalyzerEventCoalescer } from "./analyzer-events.js";
 export {
+  type AttachOptions,
+  attachProjectWatcher,
+  detachProjectWatcher,
+  registryWatcherPort,
+} from "./attach.js";
+export {
   type AnalyzerBatch,
   type AnalyzerBusEvent,
   type HealthBusEvent,

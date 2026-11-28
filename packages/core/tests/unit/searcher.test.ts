@@ -58,6 +58,7 @@ interface FakeIndexedProject {
   readonly name: string;
   readonly root: string;
   readonly active?: boolean;
+  readonly lifecycle?: "awake" | "sleeping" | "archived";
 }
 
 function fakeState(
@@ -96,6 +97,9 @@ function fakeState(
         lastIndexedAt: "2026-05-17T00:00:00.000Z",
         lastReconciledAt: null,
         active: p.active ?? true,
+        lifecycle: p.lifecycle ?? "awake",
+        lifecycleChangedAt: p.lifecycle === undefined ? null : "2026-11-01T00:00:00.000Z",
+        lifecycleOp: null,
       })),
   } as unknown as StateStore;
 }
@@ -530,6 +534,8 @@ describe("WorkspaceSearcher hybrid retrieval (RRF)", () => {
       inboundCounts: () => new Map<string, number>(),
       getFile: () => null,
       getFileEnrichment: () => null,
+      // Lifecycle notices (#593) read one listProjects() snapshot.
+      listProjects: () => [],
     } as unknown as StateStore;
     const searcher = new WorkspaceSearcher(
       fakeVectors([
@@ -585,6 +591,8 @@ describe("WorkspaceSearcher analyzer-driven match reasons (#60)", () => {
       inboundCount: () => 0,
       getFile: () => null,
       getFileEnrichment: () => null,
+      // Lifecycle notices (#593) read one listProjects() snapshot.
+      listProjects: () => [],
     } as unknown as StateStore;
   }
 
@@ -730,6 +738,8 @@ describe("WorkspaceSearcher coverage expansion (#72)", () => {
       inboundCount: () => 0,
       getFile: () => null,
       getFileEnrichment: () => null,
+      // Lifecycle notices (#593) read one listProjects() snapshot.
+      listProjects: () => [],
     } as unknown as StateStore;
   }
 
@@ -938,5 +948,117 @@ describe("WorkspaceSearcher activity (#592)", () => {
     const outside = await searcher.search({ query: "foo", path: "/tmp/elsewhere-activity" });
     expect(outside.resolvedScope.mode).toBe("all");
     expect(touched).toEqual([]);
+  });
+});
+
+describe("WorkspaceSearcher lifecycle notices (#593)", () => {
+  const sleepy = fakeProject("p1", "sleepy", "/tmp/notice-sleepy");
+  const awake = fakeProject("p2", "awake", "/tmp/notice-awake");
+  const hit = (chunkId: string, projectIdStr: string): VectorMatch => ({
+    chunkId,
+    score: 0.9,
+    metadata: { ...baseMeta, project_id: projectIdStr },
+  });
+
+  function searcherWith(
+    vectors: ReadonlyArray<VectorMatch>,
+    indexed: ReadonlyArray<FakeIndexedProject>,
+    projects: Project[] = [sleepy, awake],
+  ): WorkspaceSearcher {
+    return new WorkspaceSearcher(
+      fakeVectors(vectors),
+      fakeEmbeddings(),
+      fakeDiscovery(projects),
+      fakeState([], undefined, indexed),
+    );
+  }
+
+  const indexedBoth: ReadonlyArray<FakeIndexedProject> = [
+    { ...sleepy, lifecycle: "sleeping" },
+    { ...awake, lifecycle: "awake" },
+  ];
+
+  it("a scoped search on a sleeping project returns results and one scoped notice", async () => {
+    const r = await searcherWith([hit("c1", "p1")], indexedBoth).search({
+      query: "foo",
+      path: sleepy.root,
+    });
+    expect(r.results).toHaveLength(1);
+    expect(r.lifecycle).toEqual([
+      {
+        projectId: "p1",
+        projectName: "sleepy",
+        state: "sleeping",
+        op: null,
+        since: "2026-11-01T00:00:00.000Z",
+        scoped: true,
+      },
+    ]);
+  });
+
+  it("a scoped search on an awake project carries no notice", async () => {
+    const r = await searcherWith([hit("c2", "p2")], indexedBoth).search({
+      query: "foo",
+      path: awake.root,
+    });
+    expect(r.lifecycle).toEqual([]);
+  });
+
+  it("an unscoped search with a hit from a sleeping project returns the hit and one notice", async () => {
+    const r = await searcherWith([hit("c1", "p1"), hit("c2", "p2")], indexedBoth).search({
+      query: "foo",
+    });
+    expect(r.results.map((x) => x.projectId).sort()).toEqual(["p1", "p2"]);
+    expect(r.lifecycle).toEqual([expect.objectContaining({ projectId: "p1", scoped: false })]);
+  });
+
+  it("an unscoped search without such a hit returns no notice", async () => {
+    const r = await searcherWith([hit("c2", "p2")], indexedBoth).search({ query: "foo" });
+    expect(r.lifecycle).toEqual([]);
+  });
+
+  it("a deactivated sleeping project gets no notice", async () => {
+    const r = await searcherWith(
+      [hit("c1", "p1")],
+      [{ ...sleepy, lifecycle: "sleeping", active: false }],
+    ).search({ query: "foo" });
+    expect(r.results).toHaveLength(1);
+    expect(r.lifecycle).toEqual([]);
+  });
+
+  it("notices cap at 20, ordered by name", async () => {
+    const many = Array.from({ length: 25 }, (_, i) =>
+      fakeProject(`s${i}`, `proj-${String(i).padStart(2, "0")}`, `/tmp/notice-many-${i}`),
+    );
+    const r = await searcherWith(
+      many.map((p, i) => hit(`m${i}`, p.id)),
+      many.map((p) => ({ ...p, lifecycle: "sleeping" as const })),
+      many,
+    ).search({ query: "foo", limit: 25 });
+    expect(r.results).toHaveLength(25);
+    expect(r.lifecycle).toHaveLength(20);
+    expect(r.lifecycle.map((n) => n.projectName)).toEqual(many.slice(0, 20).map((p) => p.name));
+  });
+
+  it("the snapshot is taken before the activity touch (a wake-on-use flips the row)", async () => {
+    let lifecycle: "awake" | "sleeping" = "sleeping";
+    const state = fakeState([], undefined, []);
+    (state as { listProjects: unknown }).listProjects = () => [
+      { ...sleepy, active: true, lifecycle, lifecycleOp: null, lifecycleChangedAt: null },
+    ];
+    const searcher = new WorkspaceSearcher(
+      fakeVectors([hit("c1", "p1")]),
+      fakeEmbeddings(),
+      fakeDiscovery([sleepy]),
+      state,
+      undefined,
+      {
+        touch: () => {
+          lifecycle = "awake";
+        },
+      },
+    );
+    const r = await searcher.search({ query: "foo", path: sleepy.root });
+    expect(r.lifecycle).toEqual([expect.objectContaining({ state: "sleeping", scoped: true })]);
   });
 });
