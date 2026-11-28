@@ -21,32 +21,26 @@ import { LIZARD_VERSION, parseLizardCsv } from "../../src/analyzers/lizard.js";
 import { DEFAULT_QUALITY_THRESHOLDS } from "../../src/analyzers/quality.js";
 import type { AnalyzerConfig } from "../../src/config.js";
 import { loadConfig } from "../../src/config.js";
-import { ANALYZERS, buildRuntime, buildStateRuntime, ToolProbeCache } from "../../src/container.js";
+import { ANALYZERS, buildRuntime, ToolProbeCache } from "../../src/container.js";
 import { fileIdFor } from "../../src/discovery.js";
 import { projectId } from "../../src/models.js";
-import { NetworkBlockedError, setAllowedOutboundReasons } from "../../src/network.js";
-import { collectionNameFor } from "../../src/storage/vectors.js";
+import { setAllowedOutboundReasons } from "../../src/network.js";
 import { markModelTrusted } from "../../src/trusted-models.js";
 import { watcherBus } from "../../src/watcher/index.js";
 import { makeTestConfig } from "../helpers/config.js";
 import { mkTmpDir, rmTmpDir } from "../helpers/tmp.js";
 
-// #588 R1: any import of the transformers runtime flips this flag. The
-// factory runs only when something imports the module, so a boot that
-// never loads the model leaves it false. The module cache keeps the
-// factory from re-running, so `pipelineCalls` counts session builds per test
-// and the `imported` assertions sit in tests that run before any test that
-// deliberately loads (vitest runs a file's tests in order).
-const transformers = vi.hoisted(() => ({ imported: false, pipelineCalls: 0 }));
-vi.mock("@huggingface/transformers", () => {
-  transformers.imported = true;
-  return {
-    pipeline: async () => {
-      transformers.pipelineCalls += 1;
-      throw new Error("test: no real model in container tests");
-    },
-  };
-});
+// #588 R3: an off-catalog model with no collections row still loads at
+// boot. The mock counts session builds; the "never imported" checks for
+// registry / known models live in container_model_boot.test.ts, where no
+// test loads the model.
+const transformers = vi.hoisted(() => ({ pipelineCalls: 0 }));
+vi.mock("@huggingface/transformers", () => ({
+  pipeline: async () => {
+    transformers.pipelineCalls += 1;
+    throw new Error("test: no real model in container tests");
+  },
+}));
 
 /** Deliberately not a real binary so probes fail fast (ENOENT). */
 const MISSING_SEMGREP = "loctx-test-missing-semgrep";
@@ -695,88 +689,26 @@ describe("duplicates persistence (#586)", () => {
   });
 });
 
-describe("buildRuntime boots without loading the model (#588)", () => {
-  beforeEach(() => {
-    transformers.pipelineCalls = 0;
-  });
+describe("buildRuntime eager load for an unknown off-catalog model (#588 R3)", () => {
   afterEach(() => {
     setAllowedOutboundReasons([]);
-  });
-
-  function localConfig(dataDir: string, model: string) {
-    return makeTestConfig(join(tmp, "ws"), dataDir, {
-      embedding: Object.freeze({
-        provider: "huggingface-transformers",
-        model,
-        normalize: true,
-        idleUnloadMinutes: 10,
-      }),
-    });
-  }
-
-  it("a trusted registry model boots without importing @huggingface/transformers", async () => {
-    const dataDir = join(tmp, "data");
-    mkdirSync(dataDir, { recursive: true });
-    markModelTrusted(dataDir, "Xenova/all-MiniLM-L6-v2");
-    setAllowedOutboundReasons([]);
-    const runtime = await buildRuntime(localConfig(dataDir, "Xenova/all-MiniLM-L6-v2"));
-    try {
-      expect(transformers.imported).toBe(false);
-      expect(transformers.pipelineCalls).toBe(0);
-      expect(runtime.embeddings.isLoaded?.()).toBe(false);
-      const expected = collectionNameFor(runtime.embeddings.identity);
-      expect(expected).toBe("loctx_huggingface-transformers__Xenova-all-MiniLM-L6-v2__d384__n1");
-      expect(runtime.state.getCollectionIdentity(expected)).toBe(
-        "huggingface-transformers|Xenova/all-MiniLM-L6-v2|d=384|n=1",
-      );
-    } finally {
-      await runtime.close();
-    }
-    expect(transformers.imported).toBe(false);
-  });
-
-  it("an off-catalog model with a registered collection boots without importing it", async () => {
-    const dataDir = join(tmp, "data");
-    mkdirSync(dataDir, { recursive: true });
-    markModelTrusted(dataDir, "someone/custom-model");
-    // Seed the collections row a previous index would have written.
-    const seed = buildStateRuntime(localConfig(dataDir, "someone/custom-model"));
-    const seeded = {
-      provider: "huggingface-transformers",
-      model: "someone/custom-model",
-      dimension: 512,
-      normalize: true,
-    };
-    seed.state.registerCollection(collectionNameFor(seeded), seeded);
-    seed.close();
-    const runtime = await buildRuntime(localConfig(dataDir, "someone/custom-model"));
-    try {
-      expect(transformers.imported).toBe(false);
-      expect(transformers.pipelineCalls).toBe(0);
-      expect(runtime.embeddings.identity.dimension).toBe(512);
-    } finally {
-      await runtime.close();
-    }
   });
 
   it("an off-catalog model never indexed before still loads at boot", async () => {
     const dataDir = join(tmp, "data");
     mkdirSync(dataDir, { recursive: true });
     markModelTrusted(dataDir, "someone/brand-new-model");
+    transformers.pipelineCalls = 0;
+    const config = makeTestConfig(join(tmp, "ws"), dataDir, {
+      embedding: Object.freeze({
+        provider: "huggingface-transformers",
+        model: "someone/brand-new-model",
+        normalize: true,
+        idleUnloadMinutes: 10,
+      }),
+    });
     // The mocked pipeline() throws, so the eager boot load surfaces it.
-    await expect(buildRuntime(localConfig(dataDir, "someone/brand-new-model"))).rejects.toThrow(
-      "test: no real model in container tests",
-    );
+    await expect(buildRuntime(config)).rejects.toThrow("test: no real model in container tests");
     expect(transformers.pipelineCalls).toBe(1);
-  });
-
-  it("an untrusted model with outbound blocked still fails at boot", async () => {
-    const dataDir = join(tmp, "data");
-    mkdirSync(dataDir, { recursive: true });
-    setAllowedOutboundReasons([]);
-    await expect(
-      buildRuntime(localConfig(dataDir, "Xenova/all-MiniLM-L6-v2")),
-    ).rejects.toBeInstanceOf(NetworkBlockedError);
-    expect(transformers.pipelineCalls).toBe(0);
   });
 });

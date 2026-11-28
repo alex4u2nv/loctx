@@ -25,7 +25,7 @@ import { Icon } from "../components/icon";
 import { useLiveRefreshData, useLiveRefreshEvent } from "../components/live-refresh";
 import { SectionNav } from "../components/section-nav";
 import { api } from "../lib/api";
-import { formatBytes, formatCompact } from "../lib/format";
+import { embeddingStateLabel, formatBytes, formatCompact } from "../lib/format";
 import { useFetch } from "../lib/use-fetch";
 
 interface WatcherEvent {
@@ -246,10 +246,7 @@ function DaemonCard({ status, baseUrl }: { status: StatusPayload; baseUrl: strin
         )}
         <dt>Model</dt>
         <dd>
-          {status.runtime.embeddingModel}{" "}
-          {status.runtime.embeddingLoaded
-            ? "(loaded)"
-            : "(unloaded; loads on next search or index)"}
+          {status.runtime.embeddingModel} {embeddingStateLabel(status.runtime)}
         </dd>
         <dt>Retrieval</dt>
         <dd>{status.runtime.retrievalMode}</dd>
