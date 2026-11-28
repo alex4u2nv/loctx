@@ -2,7 +2,7 @@
  * SQLite-backed state for projects, files, chunks, and collection identity.
  */
 
-import { mkdirSync, statSync } from "node:fs";
+import { mkdirSync, statfsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import Database from "better-sqlite3";
 import {
@@ -57,7 +57,7 @@ import type {
   SymbolRefHit,
 } from "./state-types.js";
 
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 /** Snapshots kept per project by recordProjectHealth (#health). */
 export const HEALTH_HISTORY_KEEP = 100;
@@ -69,6 +69,14 @@ export const HEALTH_HISTORY_KEEP = 100;
  * may have columns this build doesn't know to populate.
  */
 export class SchemaTooNewError extends Error {}
+
+/**
+ * Raised before a long-running migration rung writes anything when the
+ * data dir's volume has less free space than the rung may need (#587).
+ * Refusing up front beats SQLITE_FULL halfway through a large
+ * transaction; the database is left exactly as it was.
+ */
+export class MigrationHeadroomError extends Error {}
 
 const QUERIES = loadQueries("../sql/state.sql", import.meta.url);
 
@@ -90,6 +98,25 @@ interface Migration {
   readonly addsColumns?: ReadonlyArray<{ readonly table: string; readonly column: string }>;
   /** Idempotent (IF NOT EXISTS) subset to run when the ALTERs already applied. */
   readonly alreadyAppliedSection?: string;
+  /**
+   * Shape test for rungs that rebuild tables rather than add columns
+   * (#587); true = skip the section. Covers a user_version walked back
+   * over a rung whose section is not safe to replay.
+   */
+  readonly isApplied?: (probe: SchemaProbe) => boolean;
+  /**
+   * Refuse the rung (before any write) when free disk is below the
+   * estimate in {@link StateStore.assertMigrationHeadroom}. For rungs
+   * that rewrite a large share of the database in one transaction.
+   */
+  readonly checkDiskHeadroom?: boolean;
+}
+
+/** Read-only schema questions a {@link Migration.isApplied} test may ask. */
+interface SchemaProbe {
+  /** PRAGMA table_info; works on FTS5 virtual tables too. */
+  columnExists(table: string, column: string): boolean;
+  tableExists(name: string): boolean;
 }
 
 const MIGRATIONS: ReadonlyArray<Migration> = [
@@ -137,7 +164,28 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
   // re-run). Also deletes the old json `duplicates` enrichment rows so the
   // startup backfill re-derives them into the new table.
   { version: 12, section: "schema_v12" },
+  // Single copy of chunk text (#587): chunk_text + contentless-delete
+  // chunks_fts. Rewrites every chunk's text and FTS row in one
+  // transaction, so it checks disk headroom first. The section drops and
+  // recreates chunks_fts, so a walk-back is detected by shape.
+  {
+    version: 13,
+    section: "schema_v13",
+    isApplied: (p) => p.tableExists("chunk_text") && !p.columnExists("chunks_fts", "chunk_id"),
+    checkDiskHeadroom: true,
+  },
 ];
+
+/** better-sqlite3's default busy timeout; restored after migrate(). */
+const DEFAULT_BUSY_TIMEOUT_MS = 5_000;
+/**
+ * Busy timeout while migrating (#587). A second process (stdio MCP, CLI)
+ * that opens the DB during the daemon's v13 rung waits for it instead of
+ * failing with SQLITE_BUSY after 5 s.
+ */
+const MIGRATION_BUSY_TIMEOUT_MS = 120_000;
+/** Slack added to the migration disk estimate (WAL index, temp files). */
+const MIGRATION_HEADROOM_SLACK_BYTES = 64 * 1024 * 1024;
 
 export class CollectionIdentityMismatch extends Error {}
 
@@ -288,33 +336,84 @@ export class StateStore {
     }
     if (current === SCHEMA_VERSION) return;
 
-    for (const m of MIGRATIONS) {
-      if (current >= m.version) continue;
-      const sql = QUERIES[m.section];
-      if (sql === undefined) throw new Error(`Missing ${m.section} in state.sql`);
-      // SQLite has no `ADD COLUMN IF NOT EXISTS`, and a column may
-      // already exist when the DB was opened by a newer build then
-      // walked back via PRAGMA user_version (test-suite scenario, plus
-      // possible downgrade). Migrations that ALTER-add columns declare
-      // them in `addsColumns`; when every declared column is present we
-      // skip the section (running the optional `alreadyAppliedSection`
-      // instead — v3 still needs its IF NOT EXISTS CREATEs). See #196.
-      const alreadyApplied =
-        m.addsColumns?.every((c) => this.columnExists(c.table, c.column)) ?? false;
-      if (!alreadyApplied) {
-        this.db.exec(sql);
-        continue;
+    this.db.pragma(`busy_timeout = ${MIGRATION_BUSY_TIMEOUT_MS}`);
+    try {
+      for (const m of MIGRATIONS) {
+        if (current >= m.version) continue;
+        // One IMMEDIATE transaction per rung (#587): the write lock is
+        // taken before the rung reads anything, a crash leaves the
+        // previous rung's user_version, and user_version commits with
+        // the rung's own changes (PRAGMA user_version is transactional).
+        this.db.transaction(() => this.applyMigration(m)).immediate();
       }
-      if (m.alreadyAppliedSection !== undefined) {
-        const fallback = QUERIES[m.alreadyAppliedSection];
-        if (fallback === undefined) {
-          throw new Error(`Missing ${m.alreadyAppliedSection} in state.sql`);
-        }
-        this.db.exec(fallback);
-      }
+    } finally {
+      this.db.pragma(`busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS}`);
     }
+  }
 
-    this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  /** One rung, inside its IMMEDIATE transaction. */
+  private applyMigration(m: Migration): void {
+    // Another process may have migrated while this one waited on the lock.
+    const row = this.db.prepare("PRAGMA user_version").get() as { user_version: number };
+    if (row.user_version >= m.version) return;
+    const sql = QUERIES[m.section];
+    if (sql === undefined) throw new Error(`Missing ${m.section} in state.sql`);
+    // SQLite has no `ADD COLUMN IF NOT EXISTS`, and a column may
+    // already exist when the DB was opened by a newer build then
+    // walked back via PRAGMA user_version (test-suite scenario, plus
+    // possible downgrade). Migrations that ALTER-add columns declare
+    // them in `addsColumns`; when every declared column is present we
+    // skip the section (running the optional `alreadyAppliedSection`
+    // instead — v3 still needs its IF NOT EXISTS CREATEs). See #196.
+    // Rungs that rebuild tables declare `isApplied` instead (#587).
+    const probe: SchemaProbe = {
+      columnExists: (table, column) => this.columnExists(table, column),
+      tableExists: (name) => this.tableExists(name),
+    };
+    const alreadyApplied =
+      (m.addsColumns?.every((c) => this.columnExists(c.table, c.column)) ?? false) ||
+      (m.isApplied?.(probe) ?? false);
+    if (!alreadyApplied) {
+      if (m.checkDiskHeadroom === true) this.assertMigrationHeadroom(m.version);
+      this.db.exec(sql);
+    } else if (m.alreadyAppliedSection !== undefined) {
+      const fallback = QUERIES[m.alreadyAppliedSection];
+      if (fallback === undefined) {
+        throw new Error(`Missing ${m.alreadyAppliedSection} in state.sql`);
+      }
+      this.db.exec(fallback);
+    }
+    this.db.exec(`PRAGMA user_version = ${m.version}`);
+  }
+
+  /**
+   * Worst-case extra disk for a rung that rewrites most of the database
+   * in one transaction (#587). Every live page may be rewritten into the
+   * WAL, and the main file can grow by up to the live size again; free
+   * pages already in the file absorb part of that growth. Measured at
+   * about 1.7x the live data on a reference-sized synthetic DB.
+   */
+  private assertMigrationHeadroom(version: number): void {
+    const pageSize = Number(this.db.pragma("page_size", { simple: true }));
+    const pages = Number(this.db.pragma("page_count", { simple: true }));
+    const free = Number(this.db.pragma("freelist_count", { simple: true }));
+    const live = (pages - free) * pageSize;
+    const freeBytes = free * pageSize;
+    const required = Math.max(live, 2 * live - freeBytes) + MIGRATION_HEADROOM_SLACK_BYTES;
+    const fs = statfsSync(dirname(this.path));
+    const available = Number(fs.bavail) * Number(fs.bsize);
+    if (available >= required) return;
+    const mib = (n: number): string => `${Math.ceil(n / (1024 * 1024))} MiB`;
+    throw new MigrationHeadroomError(
+      `state DB migration to schema ${version} needs about ${mib(required)} of free disk next to ${this.path}, but only ${mib(available)} is available. Nothing was changed. Free some disk space and restart loctx, or run \`loctx reset index --force\` and re-run \`loctx index\`.`,
+    );
+  }
+
+  private tableExists(name: string): boolean {
+    return (
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
+      undefined
+    );
   }
 
   private columnExists(table: string, column: string): boolean {
@@ -454,13 +553,17 @@ export class StateStore {
   }
 
   /**
-   * Delete every row associated with a project: chunks_fts, chunks, files,
-   * and the project itself, in one transaction. The vector store is the
-   * caller's responsibility (see VectorStore.deleteProjectChunks).
+   * Delete every row associated with a project: chunks_fts, chunk_text,
+   * chunks, files, and the project itself, in one transaction. The
+   * vector store is the caller's responsibility (see
+   * VectorStore.deleteProjectChunks).
    */
   deleteProject(id: ProjectId): void {
     const tx = this.db.transaction(() => {
+      // FTS rows are found through chunk_text, and chunk_text rows through
+      // chunks + files (#587): delete in that order.
       this.write("delete_chunks_fts_for_project", [id]);
+      this.write("delete_chunk_text_for_project", [id]);
       this.write("delete_chunks_for_project", [id]);
       this.write("delete_symbol_refs_for_project", [id]);
       this.write("delete_file_links_for_project", [id]);
@@ -473,7 +576,8 @@ export class StateStore {
   }
 
   /**
-   * Purge a project's contents (chunks_fts, chunks, symbol_refs, files)
+   * Purge a project's contents (chunks_fts, chunk_text, chunks,
+   * symbol_refs, files)
    * but keep the project row itself + its active/rebuild_pending_at
    * columns. Used by `/api/rebuild`: dropping the project row would
    * delete a persisted rebuild_pending_at marker that the next daemon
@@ -483,7 +587,9 @@ export class StateStore {
    */
   purgeProjectContents(id: ProjectId): void {
     const tx = this.db.transaction(() => {
+      // Same order as deleteProject (#587).
       this.write("delete_chunks_fts_for_project", [id]);
+      this.write("delete_chunk_text_for_project", [id]);
       this.write("delete_chunks_for_project", [id]);
       this.write("delete_symbol_refs_for_project", [id]);
       this.write("delete_file_links_for_project", [id]);
@@ -729,7 +835,8 @@ export class StateStore {
   }
 
   /**
-   * Delete a file row + cascade to chunks + chunks_fts in one transaction.
+   * Delete a file row + cascade to chunks, chunk_text and chunks_fts in
+   * one transaction.
    * Without the cascade, watcher "unlink" events would leave orphaned chunk
    * and FTS rows that no later replaceChunks call could clean up (the file_id
    * is unrecoverable once the file row is gone).
@@ -739,6 +846,7 @@ export class StateStore {
     if (file === null) return;
     const tx = this.db.transaction(() => {
       this.write("delete_chunks_fts_for_file", [file.fileId]);
+      this.write("delete_chunk_text_for_file", [file.fileId]);
       this.write("delete_chunks_for_file", [file.fileId]);
       this.write("delete_symbol_refs_for_file", [file.fileId]);
       this.write("delete_file_enrichments_for_file", [file.fileId]);
@@ -751,16 +859,20 @@ export class StateStore {
 
   /**
    * Replace every chunk row for `fileId` in a single transaction. Writes
-   * both the chunks bookkeeping table and the chunks_fts BM25 index so
-   * lexical search stays consistent with vector search.
+   * the chunks bookkeeping table, the chunk_text body (the only copy of
+   * the text, #587) and the chunks_fts BM25 index so lexical search
+   * stays consistent with vector search.
    */
   replaceChunks(fileId: FileId, chunks: Iterable<ChunkInsert>): void {
     const chunkArr = [...chunks];
     const insertChunk = this.prepare("insert_chunk");
+    const insertText = this.prepare("insert_chunk_text");
     const insertFts = this.prepare("insert_chunk_fts");
     const insertSymbolRef = this.prepare("insert_symbol_ref");
     const tx = this.db.transaction(() => {
+      // FTS rows are found through chunk_text + chunks: delete them first.
       this.write("delete_chunks_fts_for_file", [fileId]);
+      this.write("delete_chunk_text_for_file", [fileId]);
       this.write("delete_chunks_for_file", [fileId]);
       this.write("delete_symbol_refs_for_file", [fileId]);
       for (const c of chunkArr) {
@@ -771,7 +883,7 @@ export class StateStore {
         // undefined and we store NULL.
         const metadataJson = c.analyzer !== undefined ? analyzerMetadataToJson(c.analyzer) : null;
         const symbolDef = c.symbolDef ?? c.symbols[0] ?? null;
-        insertChunk.run(
+        const inserted = insertChunk.run(
           c.chunkId,
           c.fileId,
           c.startLine,
@@ -781,8 +893,15 @@ export class StateStore {
           metadataJson,
           symbolDef,
         );
-        // FTS5 has no nullable distinction; pass empty strings rather than NULL.
-        insertFts.run(c.chunkId, c.fileId, c.projectId, c.relPath, c.document, symbolsJoined ?? "");
+        // Text + FTS only for a row that was actually inserted (#587): an
+        // ignored duplicate chunk_id used to leave a second FTS row. Test
+        // `changes`, not lastInsertRowid, which an ignored insert leaves
+        // at the previous row's value.
+        if (inserted.changes === 1) {
+          const text = insertText.run(c.chunkId, c.document);
+          // FTS5 has no nullable distinction; pass empty strings rather than NULL.
+          insertFts.run(text.lastInsertRowid, c.document, symbolsJoined ?? "");
+        }
         if (c.symbolRefs !== undefined) {
           for (const ref of c.symbolRefs) {
             insertSymbolRef.run(ref.symbol, c.projectId, c.fileId, c.chunkId, ref.line, ref.kind);
@@ -797,11 +916,30 @@ export class StateStore {
     return this.readAll<ChunkRow>("list_chunks", [fileId]).map(chunkStateFromRow);
   }
 
+  /**
+   * Chunk bodies by id (#587), one query for the whole batch. Missing ids
+   * are absent from the map. Same inline-placeholder shape as
+   * {@link getAnalyzersByChunkIds}; ids come from search results.
+   */
+  getChunkDocuments(chunkIds: ReadonlyArray<string>): Map<string, string> {
+    const result = new Map<string, string>();
+    const unique = [...new Set(chunkIds)];
+    if (unique.length === 0) return result;
+    const placeholders = unique.map(() => "?").join(",");
+    const sql = `SELECT chunk_id, document FROM chunk_text WHERE chunk_id IN (${placeholders})`;
+    const rows = this.db.prepare(sql).all(...unique) as Array<{
+      chunk_id: string;
+      document: string;
+    }>;
+    for (const row of rows) result.set(row.chunk_id, row.document);
+    return result;
+  }
+
   // ---- lexical search (FTS5 / BM25) -----------------------------------
 
   /**
-   * BM25-ranked match over chunks_fts JOIN chunks. The FTS5 MATCH expression
-   * is the user's query; project + path-prefix predicates are pushed into
+   * BM25-ranked match over chunks_fts joined to chunk_text, chunks and
+   * files (#587). The FTS5 MATCH expression is the user's query; project + path-prefix predicates are pushed into
    * SQL so subtree-scoped queries don't lose the top-ranked global hits the
    * way a host-side post-filter does.
    *

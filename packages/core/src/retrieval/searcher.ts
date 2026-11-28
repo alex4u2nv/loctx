@@ -317,10 +317,25 @@ export class WorkspaceSearcher {
     fused.sort((a, b) => b.score - a.score);
     const top = fused.slice(0, limit);
 
+    // Chunk text lives only in SQLite (#587). Lexical hits already carry
+    // it; fetch the rest in one batched read covering only the returned
+    // results. A vector hit with no chunk_text row (Lance and SQLite out
+    // of sync until the reconciler repairs it) keeps its place with an
+    // empty snippet. Ranking above never reads text.
+    const needText = top.filter((e) => !lexicalById.has(e.chunkId)).map((e) => e.chunkId);
+    const documents = this.state.getChunkDocuments(needText);
+
     const results: SearchResult[] = top.map((entry) => {
       const v = vectorById.get(entry.chunkId);
       const l = lexicalById.get(entry.chunkId);
-      return assembleResult(entry, v, l, projectsById, analyzers.get(entry.chunkId) ?? null);
+      return assembleResult(
+        entry,
+        v,
+        l,
+        projectsById,
+        analyzers.get(entry.chunkId) ?? null,
+        documents.get(entry.chunkId) ?? "",
+      );
     });
 
     // Coverage expansion (#72). Skipped unless the caller asked.

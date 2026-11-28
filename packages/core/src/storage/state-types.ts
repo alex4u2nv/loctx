@@ -28,17 +28,20 @@ export interface ChunkState {
 
 /**
  * Shape passed to {@link StateStore.replaceChunks} when (re-)indexing a file.
- * Carries everything needed to write both the chunks bookkeeping row and
- * the chunks_fts BM25 row in one transaction.
+ * Carries everything needed to write the chunks bookkeeping row, the
+ * chunk_text body and the chunks_fts BM25 row in one transaction.
  *
  *   - inherits from {@link ChunkState}: chunk_id, file_id, lines, kind, symbols
- *   - `document`   — chunk body (the BM25-ranked column in chunks_fts)
- *   - `projectId`  — for FTS5 project-scoped filtering
- *   - `relPath`    — for FTS5 path-prefix filtering
+ *   - `document`   — chunk body, stored once in chunk_text and indexed
+ *                    (not stored) by the contentless chunks_fts (#587)
+ *   - `projectId`  — for the chunk's symbol_refs rows
+ *   - `relPath`    — carried for callers; scoped queries read rel_path
+ *                    from `files`
  *
  * Listing chunks back via {@link StateStore.listChunks} returns the lighter
- * {@link ChunkState} only — the FTS5 index is the source of truth for
- * `document` content; we don't denormalize it onto the chunks table.
+ * {@link ChunkState} only — chunk_text is the single source of truth for
+ * `document` content (#587); it stays off the narrow chunks table so
+ * metadata scans don't read the text.
  */
 export interface ChunkInsert extends ChunkState {
   readonly projectId: ProjectId;

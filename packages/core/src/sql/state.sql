@@ -279,6 +279,39 @@ CREATE INDEX IF NOT EXISTS idx_duplicate_windows_file ON duplicate_windows(file_
 -- rebuilt from them. The startup backfill re-runs the analyzer.
 DELETE FROM file_enrichments WHERE analyzer = 'duplicates';
 
+-- :name schema_v13
+-- Single copy of chunk text (#587). Text moves from the old FTS5 content
+-- table into chunk_text; chunks_fts becomes contentless-delete keyed by
+-- chunk_text.id, so deletes find FTS rows by rowid instead of scanning.
+-- chunk_text.id is an INTEGER PRIMARY KEY (a rowid alias), so VACUUM
+-- never renumbers it; chunks' implicit rowid would not survive VACUUM.
+-- Runs inside one IMMEDIATE transaction (StateStore.migrate).
+CREATE TABLE IF NOT EXISTS chunk_text (
+    id INTEGER PRIMARY KEY,
+    chunk_id TEXT NOT NULL UNIQUE,
+    document TEXT NOT NULL
+);
+-- No-op on a real v12 DB (the table is new). On a user_version walked
+-- back over this rung it clears text left for chunks that no longer
+-- exist, which would otherwise block insert_chunk_text for that id.
+DELETE FROM chunk_text
+WHERE NOT EXISTS (SELECT 1 FROM chunks c WHERE c.chunk_id = chunk_text.chunk_id);
+-- One text per live chunk; scans the old FTS once, probes chunks by PK.
+-- Duplicate FTS rows for one chunk_id keep the first; rows without a chunk drop.
+INSERT OR IGNORE INTO chunk_text (chunk_id, document)
+SELECT x.chunk_id, x.document FROM chunks_fts x JOIN chunks c ON c.chunk_id = x.chunk_id;
+-- Chunks with no recoverable text: force their files through re-index.
+UPDATE files SET content_sha = '' WHERE file_id IN (
+  SELECT c.file_id FROM chunks c
+  WHERE NOT EXISTS (SELECT 1 FROM chunk_text t WHERE t.chunk_id = c.chunk_id)
+);
+DROP TABLE chunks_fts;
+CREATE VIRTUAL TABLE chunks_fts USING fts5(
+    document, symbols, content = '', contentless_delete = 1, tokenize = 'porter unicode61'
+);
+INSERT INTO chunks_fts (rowid, document, symbols)
+SELECT t.id, t.document, COALESCE(c.symbols, '') FROM chunk_text t JOIN chunks c ON c.chunk_id = t.chunk_id;
+
 -- :name pragma_enable_foreign_keys
 PRAGMA foreign_keys = ON;
 
@@ -418,15 +451,39 @@ FROM chunks
 WHERE file_id = ?
 ORDER BY start_line;
 
+-- :name insert_chunk_text
+-- The one copy of a chunk's body (#587). id is the chunks_fts rowid.
+INSERT INTO chunk_text (chunk_id, document) VALUES (?, ?);
+
+-- :name delete_chunk_text_for_file
+-- Run after delete_chunks_fts_for_file (which finds FTS rows through
+-- these rows) and before delete_chunks_for_file (which this joins).
+DELETE FROM chunk_text WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE file_id = ?);
+
+-- :name delete_chunk_text_for_project
+-- Same ordering rule as delete_chunk_text_for_file, at project scope.
+DELETE FROM chunk_text WHERE chunk_id IN (
+  SELECT c.chunk_id FROM files f JOIN chunks c ON c.file_id = f.file_id WHERE f.project_id = ?
+);
+
 -- :name insert_chunk_fts
-INSERT INTO chunks_fts (chunk_id, file_id, project_id, rel_path, document, symbols)
-VALUES (?, ?, ?, ?, ?, ?);
+-- rowid = chunk_text.id. Contentless: the FTS table keeps only the index.
+INSERT INTO chunks_fts (rowid, document, symbols) VALUES (?, ?, ?);
 
 -- :name delete_chunks_fts_for_file
-DELETE FROM chunks_fts WHERE file_id = ?;
+-- Rowid lookups through idx_chunks_file and chunk_text's unique index;
+-- never a scan of the FTS table (#587).
+DELETE FROM chunks_fts WHERE rowid IN (
+  SELECT t.id FROM chunks c JOIN chunk_text t ON t.chunk_id = c.chunk_id WHERE c.file_id = ?
+);
 
 -- :name delete_chunks_fts_for_project
-DELETE FROM chunks_fts WHERE project_id = ?;
+DELETE FROM chunks_fts WHERE rowid IN (
+  SELECT t.id FROM files f
+  JOIN chunks c ON c.file_id = f.file_id
+  JOIN chunk_text t ON t.chunk_id = c.chunk_id
+  WHERE f.project_id = ?
+);
 
 -- :name probe_fts5_match
 -- Benign FTS5 MATCH used by `loctx doctor` to confirm SQLite was built
@@ -434,7 +491,7 @@ DELETE FROM chunks_fts WHERE project_id = ?;
 -- token "_loctx_probe_" is unlikely to appear in real content; returns
 -- 0 rows on a healthy index regardless of size, and throws if the
 -- FTS5 module is missing or the table is corrupt.
-SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH '_loctx_probe_' LIMIT 1;
+SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH '_loctx_probe_' LIMIT 1;
 
 -- :name probe_fts5_count
 SELECT count(*) AS n FROM chunks_fts;
@@ -579,54 +636,64 @@ DELETE FROM symbol_refs WHERE project_id = ?;
 -- :name find_symbol_in_project
 -- Definitions + references (calls/imports/reference) for a single symbol
 -- in a single project. Caller splits into defs + refs by `kind`. Files
--- joined for rel_path; chunks for line range; chunks_fts for the chunk
--- body (the chunks base table doesn't hold content — it lives in the
--- FTS5 virtual table) so the UI can show a snippet modal in one
--- round-trip.
+-- joined for rel_path; chunks for line range; chunk_text for the chunk
+-- body (#587: a unique-index lookup, where the old chunks_fts join
+-- scanned the FTS table once per ref) so the UI can show a snippet
+-- modal in one round-trip.
 SELECT s.symbol, s.project_id, s.file_id, s.chunk_id, s.line, s.kind,
        f.rel_path AS rel_path,
        c.start_line AS chunk_start, c.end_line AS chunk_end,
-       cf.document AS document
+       t.document AS document
 FROM symbol_refs s
 INNER JOIN files f ON s.file_id = f.file_id
 INNER JOIN chunks c ON s.chunk_id = c.chunk_id
-INNER JOIN chunks_fts cf ON cf.chunk_id = s.chunk_id
+INNER JOIN chunk_text t ON t.chunk_id = s.chunk_id
 WHERE s.project_id = ? AND s.symbol = ?
 ORDER BY s.kind, f.rel_path, s.line;
 
 -- :name search_lexical_all
-SELECT chunks_fts.chunk_id, chunks_fts.file_id, chunks_fts.project_id, chunks_fts.rel_path,
-       chunks_fts.document, chunks_fts.symbols,
+-- MATCH-driven: CROSS JOIN pins chunks_fts as the outer loop (#587).
+-- Without it the planner can pick idx_files_project as the outer loop
+-- and run the MATCH once per file. The text comes from chunk_text, and
+-- project_id / rel_path from files. Output column names are unchanged.
+SELECT c.chunk_id, c.file_id, f.project_id, f.rel_path,
+       t.document, c.symbols,
        c.start_line, c.end_line, c.kind,
        bm25(chunks_fts) AS rank
 FROM chunks_fts
-INNER JOIN chunks AS c ON chunks_fts.chunk_id = c.chunk_id
+CROSS JOIN chunk_text t ON t.id = chunks_fts.rowid
+CROSS JOIN chunks c ON c.chunk_id = t.chunk_id
+CROSS JOIN files f ON f.file_id = c.file_id
 WHERE chunks_fts MATCH ?
 ORDER BY bm25(chunks_fts)
 LIMIT ?;
 
 -- :name search_lexical_project
-SELECT chunks_fts.chunk_id, chunks_fts.file_id, chunks_fts.project_id, chunks_fts.rel_path,
-       chunks_fts.document, chunks_fts.symbols,
+SELECT c.chunk_id, c.file_id, f.project_id, f.rel_path,
+       t.document, c.symbols,
        c.start_line, c.end_line, c.kind,
        bm25(chunks_fts) AS rank
 FROM chunks_fts
-INNER JOIN chunks AS c ON chunks_fts.chunk_id = c.chunk_id
+CROSS JOIN chunk_text t ON t.id = chunks_fts.rowid
+CROSS JOIN chunks c ON c.chunk_id = t.chunk_id
+CROSS JOIN files f ON f.file_id = c.file_id
 WHERE chunks_fts MATCH ?
-  AND chunks_fts.project_id = ?
+  AND f.project_id = ?
 ORDER BY bm25(chunks_fts)
 LIMIT ?;
 
 -- :name search_lexical_subtree
-SELECT chunks_fts.chunk_id, chunks_fts.file_id, chunks_fts.project_id, chunks_fts.rel_path,
-       chunks_fts.document, chunks_fts.symbols,
+SELECT c.chunk_id, c.file_id, f.project_id, f.rel_path,
+       t.document, c.symbols,
        c.start_line, c.end_line, c.kind,
        bm25(chunks_fts) AS rank
 FROM chunks_fts
-INNER JOIN chunks AS c ON chunks_fts.chunk_id = c.chunk_id
+CROSS JOIN chunk_text t ON t.id = chunks_fts.rowid
+CROSS JOIN chunks c ON c.chunk_id = t.chunk_id
+CROSS JOIN files f ON f.file_id = c.file_id
 WHERE chunks_fts MATCH ?
-  AND chunks_fts.project_id = ?
-  AND chunks_fts.rel_path LIKE ?
+  AND f.project_id = ?
+  AND f.rel_path LIKE ?
 ORDER BY bm25(chunks_fts)
 LIMIT ?;
 
@@ -690,78 +757,81 @@ WHERE project_id = ?
 ORDER BY rel_path;
 
 -- :name find_literal_matches
--- Substring scan over indexed chunk text (chunks_fts.document). Used by
--- find_literal — the audit-shape tool that complements ranked
+-- Substring scan over indexed chunk text (chunk_text.document, #587).
+-- Used by find_literal — the audit-shape tool that complements ranked
 -- search_workspace. The escape character is '\' so callers that want
 -- to match a literal %, _, or \ can pre-escape them. ORDER BY keeps
 -- consumers' line-merge logic simple.
 --
--- Constraint: this scans the FTS5 text, which holds the canonical
--- chunk body. Lines outside any chunk (chunker gaps — see #360) are
--- not searched. Callers needing total file coverage should
--- supplement with a direct fs scan.
-SELECT chunks_fts.chunk_id     AS chunk_id,
-       chunks_fts.file_id      AS file_id,
-       chunks_fts.project_id   AS project_id,
-       chunks_fts.rel_path     AS rel_path,
-       chunks_fts.document     AS document,
-       chunks.start_line       AS start_line,
-       chunks.end_line         AS end_line,
-       chunks.kind             AS kind,
-       projects.name           AS project_name
-FROM chunks_fts
-INNER JOIN chunks   ON chunks.chunk_id   = chunks_fts.chunk_id
-INNER JOIN files    ON files.file_id     = chunks_fts.file_id
-INNER JOIN projects ON projects.id       = chunks_fts.project_id
-WHERE chunks_fts.document LIKE ? ESCAPE '\'
-  AND files.error IS NULL
-ORDER BY chunks_fts.rel_path, chunks.start_line;
+-- Constraint: this scans the stored chunk bodies. Lines outside any
+-- chunk (chunker gaps — see #360) are not searched. Callers needing
+-- total file coverage should supplement with a direct fs scan.
+--
+-- Unscoped, so it drives from chunk_text (a full scan of the text).
+SELECT c.chunk_id   AS chunk_id,
+       c.file_id    AS file_id,
+       f.project_id AS project_id,
+       f.rel_path   AS rel_path,
+       t.document   AS document,
+       c.start_line AS start_line,
+       c.end_line   AS end_line,
+       c.kind       AS kind,
+       p.name       AS project_name
+FROM chunk_text t
+JOIN chunks c   ON c.chunk_id = t.chunk_id
+JOIN files f    ON f.file_id = c.file_id
+JOIN projects p ON p.id = f.project_id
+WHERE t.document LIKE ? ESCAPE '\'
+  AND f.error IS NULL
+ORDER BY f.rel_path, c.start_line;
 
 -- :name find_literal_matches_project
 -- Project-scoped variant of find_literal_matches (#446): pushes the
 -- project filter into SQL instead of loading every project's matches
--- and dropping the wrong ones host-side. Bind order: document LIKE,
--- project_id.
-SELECT chunks_fts.chunk_id     AS chunk_id,
-       chunks_fts.file_id      AS file_id,
-       chunks_fts.project_id   AS project_id,
-       chunks_fts.rel_path     AS rel_path,
-       chunks_fts.document     AS document,
-       chunks.start_line       AS start_line,
-       chunks.end_line         AS end_line,
-       chunks.kind             AS kind,
-       projects.name           AS project_name
-FROM chunks_fts
-INNER JOIN chunks   ON chunks.chunk_id   = chunks_fts.chunk_id
-INNER JOIN files    ON files.file_id     = chunks_fts.file_id
-INNER JOIN projects ON projects.id       = chunks_fts.project_id
-WHERE chunks_fts.document LIKE ? ESCAPE '\'
-  AND chunks_fts.project_id = ?
-  AND files.error IS NULL
-ORDER BY chunks_fts.rel_path, chunks.start_line;
+-- and dropping the wrong ones host-side. Drives from files through
+-- idx_files_project then idx_chunks_file, so it reads only this
+-- project's text (#587). Bind order: document LIKE, project_id.
+SELECT c.chunk_id   AS chunk_id,
+       c.file_id    AS file_id,
+       f.project_id AS project_id,
+       f.rel_path   AS rel_path,
+       t.document   AS document,
+       c.start_line AS start_line,
+       c.end_line   AS end_line,
+       c.kind       AS kind,
+       p.name       AS project_name
+FROM files f
+JOIN chunks c     ON c.file_id = f.file_id
+JOIN chunk_text t ON t.chunk_id = c.chunk_id
+JOIN projects p   ON p.id = f.project_id
+WHERE t.document LIKE ? ESCAPE '\'
+  AND f.project_id = ?
+  AND f.error IS NULL
+ORDER BY f.rel_path, c.start_line;
 
 -- :name find_literal_matches_subtree
 -- Project + path-prefix scoped variant (#446). rel_path LIKE 'prefix%'
--- pushes the subtree filter into SQL. Bind order: document LIKE,
--- project_id, rel_path LIKE (prefix already `%`-suffixed + escaped).
-SELECT chunks_fts.chunk_id     AS chunk_id,
-       chunks_fts.file_id      AS file_id,
-       chunks_fts.project_id   AS project_id,
-       chunks_fts.rel_path     AS rel_path,
-       chunks_fts.document     AS document,
-       chunks.start_line       AS start_line,
-       chunks.end_line         AS end_line,
-       chunks.kind             AS kind,
-       projects.name           AS project_name
-FROM chunks_fts
-INNER JOIN chunks   ON chunks.chunk_id   = chunks_fts.chunk_id
-INNER JOIN files    ON files.file_id     = chunks_fts.file_id
-INNER JOIN projects ON projects.id       = chunks_fts.project_id
-WHERE chunks_fts.document LIKE ? ESCAPE '\'
-  AND chunks_fts.project_id = ?
-  AND chunks_fts.rel_path LIKE ? ESCAPE '\'
-  AND files.error IS NULL
-ORDER BY chunks_fts.rel_path, chunks.start_line;
+-- pushes the subtree filter into SQL. Same drive order as the project
+-- variant. Bind order: document LIKE, project_id, rel_path LIKE (prefix
+-- already `%`-suffixed + escaped).
+SELECT c.chunk_id   AS chunk_id,
+       c.file_id    AS file_id,
+       f.project_id AS project_id,
+       f.rel_path   AS rel_path,
+       t.document   AS document,
+       c.start_line AS start_line,
+       c.end_line   AS end_line,
+       c.kind       AS kind,
+       p.name       AS project_name
+FROM files f
+JOIN chunks c     ON c.file_id = f.file_id
+JOIN chunk_text t ON t.chunk_id = c.chunk_id
+JOIN projects p   ON p.id = f.project_id
+WHERE t.document LIKE ? ESCAPE '\'
+  AND f.project_id = ?
+  AND f.rel_path LIKE ? ESCAPE '\'
+  AND f.error IS NULL
+ORDER BY f.rel_path, c.start_line;
 
 -- :name count_files_indexed_since
 -- Number of file rows in a project whose `indexed_at` is at or after
