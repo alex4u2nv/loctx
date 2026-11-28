@@ -12,11 +12,12 @@
 
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { buildRuntime, loadConfig, type Runtime, readPackageVersion } from "@loctx/core";
+import { buildRuntime, loadConfig, readPackageVersion } from "@loctx/core";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { ToolBackend } from "./backend.js";
 import { ProcessFaultTracker } from "./process-faults.js";
-import { registerTools } from "./registry.js";
 
 export type {
   RefreshInput,
@@ -58,7 +59,8 @@ export function isProcessEntry(importMetaUrl: string, argv1: string | undefined)
 
 async function main(): Promise<void> {
   // A long-lived stdio server must outlive transient failures. The MCP
-  // process builds its own runtime (watcher, reconciler, analyzer queue),
+  // process may build its own runtime (watcher, reconciler, analyzer queue)
+  // when no daemon is reachable,
   // so a stray rejection from a background task — or cross-process DB /
   // LanceDB contention while the daemon writes — would otherwise crash the
   // process and surface to the agent as "session expired" with no
@@ -83,17 +85,25 @@ async function main(): Promise<void> {
     }
   });
 
-  const runtime: Runtime = await buildRuntime(loadConfig());
+  const config = loadConfig();
+  const backend = new ToolBackend({
+    config,
+    buildLocal: () => buildRuntime(config),
+    faults: () => faults.snapshot(),
+    bridgeEnabled: process.env["LOCTX_MCP_BRIDGE"] !== "0",
+    clientInfo: { name: "loctx-mcp-bridge", version: SERVER_INFO.version },
+  });
   const server = new Server(SERVER_INFO, { capabilities: { tools: {} } });
-  registerTools(server, runtime, { processFaults: () => faults.snapshot() });
+  server.setRequestHandler(ListToolsRequestSchema, () => backend.listTools());
+  server.setRequestHandler(CallToolRequestSchema, (req) =>
+    backend.callTool(req.params.name, req.params.arguments),
+  );
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
 
   // Log to stderr — stdout is the JSON-RPC channel.
-  console.error(
-    `[loctx-mcp] connected (workspace_roots: ${runtime.config.workspaceRoots.join(", ")})`,
-  );
+  console.error(`[loctx-mcp] connected (workspace_roots: ${config.workspaceRoots.join(", ")})`);
 
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
     console.error(`[loctx-mcp] received ${signal}, shutting down...`);
@@ -102,7 +112,7 @@ async function main(): Promise<void> {
     } catch (err) {
       console.error(`[loctx-mcp] server.close error: ${(err as Error).message}`);
     }
-    await runtime.close();
+    await backend.close();
     process.exit(0);
   };
 
