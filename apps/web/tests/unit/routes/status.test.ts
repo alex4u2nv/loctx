@@ -86,3 +86,49 @@ describe("GET /api/status embeddingLoaded", () => {
     expect(body.runtime).toMatchObject({ embeddingReady: false, embeddingLoaded: false });
   });
 });
+
+describe("GET /api/status lifecycle (#596)", () => {
+  it("is null without a lifecycle service", async () => {
+    const app = appWith(mountStatus, statusConfig(), runtimeWith({}));
+    const body = (await (await app.request("/api/status")).json()) as StatusPayload;
+    expect(body.lifecycle).toBeNull();
+  });
+
+  it("carries the policy and the count of suggestions that still apply", async () => {
+    const record = (id: string, lifecycle: string) => ({ id, lifecycle, lifecycleOp: null });
+    const runtime = {
+      ...runtimeWith({}),
+      state: {
+        readUsageStats: () => [],
+        listProjects: () => [record("a", "awake"), record("b", "sleeping"), record("c", "awake")],
+      },
+    } as unknown as Runtime;
+    const plan = {
+      computedAt: "2026-11-28T08:00:00.000Z",
+      mode: "suggest",
+      // a: applies. b: a sleep of a sleeping project no longer does. c: in flight.
+      actions: ["a", "b", "c"].map((projectId) => ({ verb: "sleep", projectId })),
+      footprintBytes: 99,
+      budgetBytes: null,
+      projectedBytes: 99,
+      overBudget: false,
+    };
+    const app = new Hono();
+    mountStatus(
+      app,
+      statusConfig(),
+      async () => runtime,
+      {
+        inflight: () => [{ projectId: "c", op: "waking" }],
+      } as never,
+      { lastPlan: () => plan } as never,
+    );
+    const body = (await (await app.request("/api/status")).json()) as StatusPayload;
+    expect(body.lifecycle).toMatchObject({
+      mode: "suggest",
+      footprintBytes: 99,
+      planComputedAt: plan.computedAt,
+      suggestions: 1,
+    });
+  });
+});

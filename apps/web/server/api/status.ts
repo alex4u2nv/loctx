@@ -1,5 +1,7 @@
 import {
   type Config,
+  type LifecycleScheduler,
+  type ProjectLifecycle,
   type Runtime,
   readActiveDaemon,
   summarizeUsage,
@@ -8,6 +10,7 @@ import {
 import type { Hono } from "hono";
 import type { StatusPayload, ValueMetrics } from "../../shared/contracts.js";
 import { indexSizeBytes } from "../lib/index-size.js";
+import { lifecycleSummary, liveSuggestionCount } from "../lib/lifecycle-views.js";
 
 const ZERO_VALUE: ValueMetrics = {
   queries: 0,
@@ -20,7 +23,13 @@ const ZERO_VALUE: ValueMetrics = {
   avgLatencyMs: 0,
 };
 
-export function mountStatus(app: Hono, config: Config, getRuntime: () => Promise<Runtime>): void {
+export function mountStatus(
+  app: Hono,
+  config: Config,
+  getRuntime: () => Promise<Runtime>,
+  lifecycle?: ProjectLifecycle,
+  scheduler?: LifecycleScheduler,
+): void {
   // One discovery instance for the server's lifetime instead of one per
   // request (#455) — /api/status is polled every 3-8s by the admin UI.
   const discovery = new WorkspaceDiscovery(config.workspaceRoots);
@@ -58,6 +67,7 @@ export function mountStatus(app: Hono, config: Config, getRuntime: () => Promise
       lastFreedBytes: null as number | null,
     };
     let value: ValueMetrics = ZERO_VALUE;
+    let lifecycleStatus: StatusPayload["lifecycle"] = null;
     try {
       const rt = await getRuntime();
       embeddingReady = true;
@@ -67,6 +77,14 @@ export function mountStatus(app: Hono, config: Config, getRuntime: () => Promise
       analyzers = rt.enrichments.status();
       maintenance = rt.maintenanceStatus();
       value = summarizeUsage(rt.state.readUsageStats()).workspace;
+      if (lifecycle !== undefined) {
+        const plan = scheduler?.lastPlan() ?? null;
+        const inflight = new Set(lifecycle.inflight().map((i) => i.projectId as string));
+        lifecycleStatus = {
+          ...lifecycleSummary(config, plan),
+          suggestions: liveSuggestionCount(plan, rt.state.listProjects(), inflight),
+        };
+      }
     } catch {
       // Leave defaults; daemon is still booting or build failed.
     }
@@ -103,6 +121,7 @@ export function mountStatus(app: Hono, config: Config, getRuntime: () => Promise
       maintenance,
       projects: projects.map((p) => ({ id: p.id, name: p.name, root: p.root })),
       value,
+      lifecycle: lifecycleStatus,
     };
     return c.json(payload);
   });

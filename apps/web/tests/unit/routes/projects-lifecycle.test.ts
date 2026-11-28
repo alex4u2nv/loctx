@@ -12,6 +12,7 @@ import { join } from "node:path";
 import {
   type ActivitySource,
   buildRuntime,
+  type LifecycleScheduler,
   makeProject,
   type ProjectId,
   type ProjectLifecycle,
@@ -340,7 +341,17 @@ describe("project lifecycle surfaces on a real runtime (#592)", () => {
     const list = await get("/api/projects");
     expect(list.status).toBe(200);
     const payload = list.body as ProjectsPayload;
-    const fresh = { state: "awake", pinned: false, lastActivityAt: null, changedAt: null };
+    const fresh = {
+      state: "awake",
+      pinned: false,
+      lastActivityAt: null,
+      changedAt: null,
+      // #596 extension: no service in this harness, so nothing in flight.
+      op: null,
+      archive: null,
+      suggestion: null,
+      lastResult: null,
+    };
     expect(payload.active.map((r) => [r.id, r.lifecycle])).toEqual([
       [demo.id, { ...fresh, pinned: true }],
     ]);
@@ -376,5 +387,197 @@ describe("project lifecycle surfaces on a real runtime (#592)", () => {
 
     writeFileSync(join(root, "src", "new.ts"), "export const fresh = 1;\n");
     await vi.waitFor(() => expect(sources).toContain(`${demo.id}:watch`), { timeout: 5_000 });
+  });
+});
+
+describe("POST /api/projects/activate on an archived project (#596 R6)", () => {
+  it("restores through the lifecycle and skips the attach and index pass", async () => {
+    const indexed: string[] = [];
+    const calls: string[] = [];
+    const lifecycle = {
+      restore: async (id: string, opts: { reason: string }) => {
+        calls.push(`restore:${id}:${opts.reason}`);
+        return {};
+      },
+      wake: async () => {
+        calls.push("wake");
+        return {};
+      },
+    } as unknown as ProjectLifecycle;
+    const { app, tracker } = lifecycleApp(
+      {
+        state: {
+          getProjectRecord: () => ({ lifecycle: "archived" }),
+        } as unknown as Partial<Runtime["state"]>,
+        indexer: {
+          indexProject: (async (p: { id: string }) => {
+            indexed.push(p.id);
+            return {};
+          }) as unknown as Runtime["indexer"]["indexProject"],
+        },
+      },
+      { lifecycle },
+    );
+    const { status, body } = await postJson(app, "/api/projects/activate", { path: demoRoot });
+    expect(status).toBe(200);
+    expect(body).toMatchObject({ ok: true, queuedForIndex: false, restoring: true });
+    expect(calls).toEqual([`restore:${demoId}:user`]);
+    expect(indexed).toEqual([]);
+    expect(tracker.snapshot().get(demoId)).toBeUndefined();
+  });
+});
+
+/**
+ * #596 rows on a real runtime and state DB, with a fake lifecycle
+ * service and scheduler: in-flight op, archive info, suggestion, last
+ * result, and the health precedence op > archived > sleeping > watcher.
+ */
+describe("/api/projects lifecycle rows (#596)", () => {
+  let tmp: string;
+  let workspace: string;
+  let runtime: Runtime;
+  let config: ReturnType<typeof makeTestConfig>;
+  const saved: Record<string, string | undefined> = {};
+
+  const dirs = (name: string): string => {
+    const r = join(workspace, name);
+    mkdirSync(join(r, "src"), { recursive: true });
+    mkdirSync(join(r, ".git"), { recursive: true });
+    writeFileSync(join(r, ".git", "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(join(r, "src", "app.ts"), "export const answer = 42;\n");
+    return r;
+  };
+
+  beforeEach(async () => {
+    tmp = realpathSync(mkdtempSync(join(tmpdir(), "loctx-lifecycle-rows-")));
+    for (const key of ["LOCTX_DATA_DIR", "LOCTX_CONFIG_DIR"]) saved[key] = process.env[key];
+    process.env["LOCTX_DATA_DIR"] = join(tmp, "data");
+    process.env["LOCTX_CONFIG_DIR"] = join(tmp, "cfg");
+    workspace = join(tmp, "ws");
+    config = makeTestConfig(workspace, join(tmp, "data"));
+    runtime = await buildRuntime(config);
+  });
+
+  afterEach(async () => {
+    await runtime.close();
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  function appWithLifecycle(lifecycle: unknown, scheduler: unknown): Hono {
+    const app = new Hono();
+    registerErrorBoundary(app);
+    mountProjects(
+      app,
+      config,
+      new WatcherRegistry(),
+      async () => runtime,
+      createRebuildTracker(),
+      lifecycle as ProjectLifecycle,
+      scheduler as LifecycleScheduler,
+    );
+    return app;
+  }
+
+  it("carries op, archive, suggestion and last result; health follows the lifecycle", async () => {
+    const waking = makeProject(dirs("waking"));
+    const archived = makeProject(dirs("archived"));
+    const sleeping = makeProject(dirs("sleeping"));
+    const idle = makeProject(dirs("idle"));
+    for (const p of [waking, archived, sleeping, idle]) {
+      runtime.state.upsertProjectWithActive(p, true);
+      await runtime.indexer.indexProject(p);
+    }
+    const now = new Date("2026-11-20T08:00:00.000Z");
+    // A sleeping row with an in-flight wake reads `waking`, not `sleeping`.
+    runtime.state.setProjectLifecycle(waking.id, "sleeping", now);
+    runtime.state.setProjectLifecycle(archived.id, "archived", now);
+    runtime.state.setProjectLifecycle(sleeping.id, "sleeping", now);
+    const lastResult = {
+      projectId: idle.id,
+      verb: "wake",
+      from: "sleeping",
+      to: "awake",
+      reason: "user",
+      startedAt: "2026-11-28T10:00:00.000Z",
+      finishedAt: "2026-11-28T10:00:02.000Z",
+      reindexed: 0,
+      fallback: null,
+      archiveBytes: null,
+      warnings: [],
+    };
+    const lifecycle = {
+      inflight: () => [
+        { projectId: waking.id, op: "waking", reason: "use", startedAt: now.toISOString() },
+      ],
+      archiveInfo: (id: string) =>
+        id === archived.id
+          ? { bytes: 2048, archivedAt: now.toISOString(), files: 1, chunks: 1, restorable: true }
+          : null,
+      lastResult: (id: string) => (id === idle.id ? lastResult : null),
+    };
+    const action = (verb: string, p: { id: string; name: string }) => ({
+      verb,
+      projectId: p.id,
+      projectName: p.name,
+      reason: "idle",
+      idleDays: 12,
+      freesBytes: 0,
+    });
+    const scheduler = {
+      lastPlan: () => ({
+        computedAt: now.toISOString(),
+        mode: "suggest",
+        // idle: applies (awake). sleeping: a planned sleep no longer
+        // applies once the row is asleep. waking: busy, hidden.
+        actions: [action("sleep", idle), action("sleep", sleeping), action("archive", waking)],
+        footprintBytes: 10,
+        budgetBytes: null,
+        projectedBytes: 10,
+        overBudget: false,
+      }),
+      tick: async () => ({}),
+    };
+    const res = await appWithLifecycle(lifecycle, scheduler).request("/api/projects");
+    expect(res.status).toBe(200);
+    const payload = (await res.json()) as ProjectsPayload;
+    const rows = new Map(payload.active.map((r) => [r.name, r]));
+
+    expect(rows.get("waking")?.health).toBe("waking");
+    expect(rows.get("waking")?.lifecycle).toMatchObject({ op: "waking", suggestion: null });
+
+    expect(rows.get("archived")?.health).toBe("archived");
+    expect(rows.get("archived")?.healthHint).toContain("2 KB");
+    expect(rows.get("archived")?.lifecycle?.archive).toEqual({
+      bytes: 2048,
+      archivedAt: now.toISOString(),
+      files: 1,
+      chunks: 1,
+      restorable: true,
+    });
+
+    // Sleeping has no watcher; it must never fall through to `ready`.
+    expect(rows.get("sleeping")?.health).toBe("sleeping");
+    expect(rows.get("sleeping")?.healthHint).toContain("asleep since 2026-11-20");
+    expect(rows.get("sleeping")?.lifecycle?.suggestion).toBeNull();
+
+    expect(rows.get("idle")?.lifecycle).toMatchObject({
+      op: null,
+      archive: null,
+      suggestion: { verb: "sleep", reason: "idle", idleDays: 12 },
+      lastResult: { ok: true, verb: "wake", reindexed: 0, finishedAt: lastResult.finishedAt },
+    });
+    expect(rows.get("idle")?.health).toBe("ready");
+
+    expect(payload.lifecycle).toMatchObject({
+      mode: "suggest",
+      footprintBytes: 10,
+      overBudget: false,
+      planComputedAt: now.toISOString(),
+    });
+    expect(typeof payload.archiveSizeBytes).toBe("number");
   });
 });

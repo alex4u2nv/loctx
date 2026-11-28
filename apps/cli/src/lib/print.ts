@@ -2,7 +2,12 @@
  * Stdout formatting helpers shared by the search and config commands.
  */
 
-import type { Config, SearchResult } from "@loctx/core";
+import {
+  type Config,
+  type LifecycleNotice,
+  lifecycleNoticeText,
+  type SearchResult,
+} from "@loctx/core";
 
 /**
  * The subset of the core searcher's {@link SearchResult} the CLI
@@ -48,7 +53,13 @@ export function printSearchResponse(payload: {
   };
   readonly results: ReadonlyArray<SearchResultRow>;
   readonly warnings: ReadonlyArray<string>;
+  /** Sleeping / archived projects the search touched (#593); absent from older daemons. */
+  readonly lifecycle?: ReadonlyArray<LifecycleNotice>;
 }): void {
+  // #596: the same sentences the web UI's LifecycleNotices renders.
+  for (const notice of payload.lifecycle ?? []) {
+    console.error(`# lifecycle: ${lifecycleNoticeText(notice)}`);
+  }
   const scopeLabel = [
     payload.resolvedScope.mode,
     payload.resolvedScope.project ? `(${payload.resolvedScope.project.name})` : "",

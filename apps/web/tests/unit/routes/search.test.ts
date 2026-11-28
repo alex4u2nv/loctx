@@ -120,6 +120,34 @@ describe("POST /api/search — happy path + errors", () => {
     expect(payload.indexHealth).toMatchObject({ reconciling: true, currentProject: "demo" });
   });
 
+  it("mirrors the core response's lifecycle notices (#596 R11)", async () => {
+    const notice = {
+      projectId: "p-1",
+      projectName: "napper",
+      state: "sleeping",
+      op: null,
+      since: "2026-11-20T08:00:00.000Z",
+      scoped: true,
+    };
+    const app = appWith(
+      mountSearch,
+      fakeConfig(),
+      fakeRuntime({
+        searcher: {
+          search: (async () => ({
+            resolvedScope: { mode: "project", project: null, relPrefix: null },
+            results: [],
+            warnings: [],
+            lifecycle: [notice],
+          })) as never,
+        },
+      }),
+    );
+    const { status, body } = await postJson(app, "/api/search", { query: "auth" });
+    expect(status).toBe(200);
+    expect((body as { lifecycle: unknown }).lifecycle).toEqual([notice]);
+  });
+
   it("500s with a sanitized error when the searcher throws (no internals leaked)", async () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const app = appWith(

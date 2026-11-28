@@ -26,6 +26,7 @@ export function fakeConfig(overrides: Partial<Config> = {}): Config {
       logDir: "/tmp/loctx-test-data/logs",
       archiveDir: "/tmp/loctx-test-data/archives",
     },
+    lifecycle: { mode: "suggest", sleepAfterDays: 7, archiveAfterDays: 30, diskBudgetMb: 0 },
     ...overrides,
   } as unknown as Config;
 }
@@ -101,6 +102,7 @@ export function fakeRuntime(parts: FakeRuntimeParts = {}): Runtime {
       purgeProjectContents: () => undefined,
       deleteProject: () => undefined,
       discardArchiveState: () => false,
+      touchProject: () => true,
       ...parts.state,
     },
     reconciler: {

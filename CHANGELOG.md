@@ -94,6 +94,37 @@
   `loctx config init` output. The decision is a pure `planLifecycle`
   function; the daemon's `LifecycleScheduler` keeps the last plan and
   last execution report for the CLI and UI (#596).
+- Lifecycle commands, API and `/projects` surfaces (#596). New CLI verbs
+  `loctx sleep|wake|archive|restore|pin|unpin [path]` and
+  `loctx lifecycle [--json]`. `sleep`, `wake` of a sleeping project,
+  `pin`, `unpin` and `lifecycle` work without a daemon (state only);
+  `archive`, `restore` and `wake` of an archived project need one and say
+  so. `wake`, `archive` and `restore` wait for the result and print the
+  transition, how long it took, files re-embedded and how to undo it;
+  `--no-wait` returns once the daemon accepts. A 409 exits 2. New HTTP
+  routes `POST /api/projects/{sleep,wake,archive,restore,pin}`,
+  `GET /api/lifecycle` and `POST /api/lifecycle/plan`; the long verbs
+  check their preconditions first (`ProjectLifecycle.preflight`) and
+  answer 202, and errors map to 404, 409, 507 or 503 with
+  `{ error, detail }`. `/api/projects` rows gain the in-flight op,
+  archive info, the scheduler's suggestion and the last result; the
+  payload gains `archiveSizeBytes` and a `lifecycle` policy summary, and
+  `/api/status` a `lifecycle` summary with a suggestion count.
+  Activating an archived project now answers `restoring: true` with
+  `queuedForIndex: false`. `/projects` shows `sleeping`, `archived`,
+  `waking`, `archiving` and `restoring` badges (a sleeping project no
+  longer reads `ready`), offers sleep, wake, archive (confirmed),
+  restore and pin or unpin in the row menu, shows last use, a pin glyph
+  and the archive size, lists suggestions with an apply button each in
+  `suggest` mode, warns when the plan stays over the disk budget, and
+  links to the lifecycle section of the Config page, which now scrolls
+  to a `#cfg-…` anchor. `/search` and the project page's scoped search
+  render lifecycle notices, and `loctx search` prints them to stderr in
+  the same words. MCP `workspace_status` entries carry `lifecycle` and
+  the result `lifecycleMode`; the `search_workspace` description
+  documents `lifecycle`. A stdio MCP server serving from its own
+  runtime forwards wake-on-use to a running daemon, at most once a
+  minute per project, without failing or slowing the call.
 
 ### Changed
 

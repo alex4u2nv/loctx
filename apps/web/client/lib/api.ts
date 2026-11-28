@@ -18,6 +18,10 @@ import type {
   FindLiteralPayload,
   FindUsagesPayload,
   FindUsagesRequest,
+  LifecycleAccepted,
+  LifecyclePayload,
+  LifecyclePlanView,
+  LifecycleResultView,
   McpLogsPayload,
   McpToolsPayload,
   ModelsPayload,
@@ -204,4 +208,27 @@ export const api = {
     postJson<{ ok: true; paused: string; state: string }>("/api/watch/pause", { projectId }),
   watchResume: (projectId: string) =>
     postJson<{ ok: true; resumed: string; state: string }>("/api/watch/resume", { projectId }),
+  // Lifecycle (#596). wake / archive / restore reply 202 once accepted;
+  // the outcome shows up as `lifecycle.lastResult` on the projects row.
+  sleepProject: (path: string) =>
+    postJson<{ ok: true; project: ProjectRef; result: LifecycleResultView }>(
+      "/api/projects/sleep",
+      { path },
+    ),
+  wakeProject: (path: string) => postJson<LifecycleAccepted>("/api/projects/wake", { path }),
+  archiveProject: (path: string) => postJson<LifecycleAccepted>("/api/projects/archive", { path }),
+  restoreProject: (path: string) => postJson<LifecycleAccepted>("/api/projects/restore", { path }),
+  pinProject: (path: string, pinned: boolean) =>
+    postJson<{ ok: true; project: ProjectRef; pinned: boolean }>("/api/projects/pin", {
+      path,
+      pinned,
+    }),
+  lifecycle: () => getJson<LifecyclePayload>("/api/lifecycle"),
+  lifecyclePlan: () => postJson<{ plan: LifecyclePlanView }>("/api/lifecycle/plan", {}),
 };
+
+interface ProjectRef {
+  readonly id: string;
+  readonly name: string;
+  readonly root: string;
+}

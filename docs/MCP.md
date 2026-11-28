@@ -42,6 +42,10 @@ A 0-hit response from loctx is **not** the same as `grep` returning nothing.
 
 Don't silently fall back to `grep` on the first 0-hit — you'll lose the signal that the index is the problem, not the query.
 
+### Sleeping and archived projects
+
+Each `workspace_status` project carries `lifecycle.state` (`awake`, `sleeping`, `archived`), and the result carries the workspace `lifecycleMode`. A `search_workspace` response lists sleeping or archived projects in scope under `lifecycle`. A scoped query wakes a sleeping project (results come from its existing index meanwhile) or restores an archived one (it returns nothing until the restore finishes): repeat the query shortly. With the stdio server in local-fallback mode (no daemon reachable at startup, or `LOCTX_MCP_BRIDGE=0`), the wake is forwarded to a running daemon, at most once a minute per project; without a daemon nothing wakes and the call is not slowed.
+
 ## Transports
 
 | Transport | When to use | Binary | Endpoint |

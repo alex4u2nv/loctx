@@ -11,6 +11,13 @@ export type WatcherState = "active" | "paused" | "failed";
 /** Mirrors core's `LifecycleState` (#592); kept local so the client never imports core. */
 export type LifecycleState = "awake" | "sleeping" | "archived";
 
+/** An in-flight lifecycle op (#596); `waking` lives in daemon memory only. */
+export type LifecycleOpView = "waking" | "archiving" | "restoring";
+
+export type LifecycleVerbView = "sleep" | "wake" | "archive" | "restore";
+
+export type LifecycleModeView = "off" | "suggest" | "auto";
+
 /** What the lifecycle system has recorded for a project (#592; #596 extends it). */
 export interface ProjectLifecycleView {
   readonly state: LifecycleState;
@@ -19,6 +26,100 @@ export interface ProjectLifecycleView {
   readonly lastActivityAt: string | null;
   /** When `state` last changed; the migration time for pre-v14 rows. */
   readonly changedAt: string | null;
+  /** The daemon's in-memory op, else the persisted one; null when idle. */
+  readonly op: LifecycleOpView | null;
+  /** Manifest summary of the archive; set for archived projects only. */
+  readonly archive: {
+    readonly bytes: number;
+    readonly archivedAt: string;
+    readonly files: number;
+    readonly chunks: number;
+    /** False when restore would re-index from disk (embedding model changed, format). */
+    readonly restorable: boolean;
+  } | null;
+  /** The scheduler's planned action for this project, while it still applies. */
+  readonly suggestion: {
+    readonly verb: "wake" | "sleep" | "archive";
+    readonly reason: "idle" | "idle-inactive" | "budget" | "changed-on-disk";
+    readonly idleDays: number;
+  } | null;
+  /** Outcome of the last transition since the daemon started; null before one. */
+  readonly lastResult: LifecycleResultView | LifecycleFailureView | null;
+}
+
+export interface LifecycleResultView {
+  readonly ok: true;
+  readonly verb: LifecycleVerbView;
+  readonly from: LifecycleState;
+  readonly to: LifecycleState;
+  readonly startedAt: string;
+  readonly finishedAt: string;
+  /** Files the follow-up reconcile re-embedded; null when none ran. */
+  readonly reindexed: number | null;
+  /** Why a restore re-indexed from disk instead of using the archive. */
+  readonly fallback: string | null;
+  /** Archive size after an archive; null otherwise. */
+  readonly archiveBytes: number | null;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+export interface LifecycleFailureView {
+  readonly ok: false;
+  readonly verb: LifecycleVerbView;
+  readonly finishedAt: string;
+  readonly error: string;
+}
+
+/** Workspace lifecycle policy plus the latest plan's disk figures (#596). */
+export interface LifecycleSummary {
+  readonly mode: LifecycleModeView;
+  readonly sleepAfterDays: number;
+  readonly archiveAfterDays: number;
+  readonly diskBudgetMb: number;
+  readonly footprintBytes: number;
+  /** null when `disk_budget_mb` is 0. */
+  readonly budgetBytes: number | null;
+  /** True when the plan stays over budget after every archive it could plan. */
+  readonly overBudget: boolean;
+  readonly planComputedAt: string | null;
+}
+
+/** Structural copy of core's `LifecyclePlan` (#595). */
+export interface LifecyclePlanView {
+  readonly computedAt: string;
+  readonly mode: LifecycleModeView;
+  readonly actions: ReadonlyArray<{
+    readonly verb: "wake" | "sleep" | "archive";
+    readonly projectId: string;
+    readonly projectName: string;
+    readonly reason: "idle" | "idle-inactive" | "budget" | "changed-on-disk";
+    readonly idleDays: number;
+    readonly freesBytes: number;
+  }>;
+  readonly footprintBytes: number;
+  readonly budgetBytes: number | null;
+  readonly projectedBytes: number;
+  readonly overBudget: boolean;
+}
+
+/** `GET /api/lifecycle`. */
+export interface LifecyclePayload {
+  readonly policy: LifecycleSummary;
+  readonly plan: LifecyclePlanView | null;
+  readonly inflight: ReadonlyArray<{
+    readonly projectId: string;
+    readonly op: LifecycleOpView;
+    readonly startedAt: string;
+  }>;
+}
+
+/** `202` body of `POST /api/projects/{wake,archive,restore}`. */
+export interface LifecycleAccepted {
+  readonly accepted: true;
+  readonly project: { readonly id: string; readonly name: string; readonly root: string };
+  readonly verb: "wake" | "archive" | "restore";
+  /** Daemon clock when the op was accepted; a waiter compares `lastResult.finishedAt` to it. */
+  readonly acceptedAt: string;
 }
 
 /**
@@ -52,7 +153,12 @@ export type ProjectHealth =
   | "reconciling"
   | "active"
   | "ready"
-  | "orphaned";
+  | "orphaned"
+  | "sleeping"
+  | "archived"
+  | "waking"
+  | "archiving"
+  | "restoring";
 
 export interface ProjectsRow {
   readonly id: string;
@@ -185,6 +291,10 @@ export interface ProjectsPayload {
   readonly homeDir: string;
   /** Measured on-disk index size (vector store + state DB), in bytes. */
   readonly indexSizeBytes: number;
+  /** Bytes held by project archives (#596); not part of `indexSizeBytes`. */
+  readonly archiveSizeBytes: number;
+  /** Lifecycle policy and the latest plan's disk figures (#596). */
+  readonly lifecycle: LifecycleSummary;
 }
 
 /**

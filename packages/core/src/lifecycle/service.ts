@@ -97,6 +97,13 @@ const VERB_OF: Readonly<Record<OpKey, LifecycleVerb>> = Object.freeze({
   restoring: "restore",
 });
 
+const OP_OF: Readonly<Record<LifecycleVerb, OpKey>> = Object.freeze({
+  sleep: "sleep",
+  wake: "waking",
+  archive: "archiving",
+  restore: "restoring",
+});
+
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -259,6 +266,33 @@ export class ProjectLifecycle {
         }),
       );
     });
+  }
+
+  /**
+   * Synchronous precondition check used by transports (#596 R4); throws
+   * the {@link LifecycleError} the verb would reject with. Runs the same
+   * checks the verb runs at its start (#593 table, #594 R2 and R11) and
+   * nothing else: a call that would join an op already in flight passes.
+   * A wake of an archived project checks restore's preconditions, the
+   * way `wake` hands it to `restore`.
+   */
+  preflight(id: ProjectId, verb: LifecycleVerb): void {
+    const op = OP_OF[verb];
+    const cur = this.ops.get(id);
+    if (cur !== undefined) {
+      if (cur.op === op || (verb === "wake" && cur.op === "restoring")) return;
+      throw new LifecycleError("busy", `${cur.op} already in flight for ${id}`);
+    }
+    if (verb === "sleep") {
+      this.require(id, ["awake"]);
+    } else if (verb === "wake") {
+      const rec = this.require(id, ["awake", "sleeping", "archived"]);
+      if (rec.lifecycle === "archived") this.preflight(id, "restore");
+    } else if (verb === "archive") {
+      this.steps.checkArchiveHeadroom(this.steps.checkArchivable(id));
+    } else {
+      this.steps.checkRestoreHeadroom(this.steps.checkRestorable(id));
+    }
   }
 
   /** Manifest summary of a project's archive, or null without one. Cached by (mtime, size). */

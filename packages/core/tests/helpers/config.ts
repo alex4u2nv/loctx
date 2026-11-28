@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { DEFAULT_QUALITY_THRESHOLDS } from "../../src/analyzers/quality.js";
-import type { Config } from "../../src/config.js";
+import { type Config, DEFAULT_LIFECYCLE } from "../../src/config.js";
 import { defaultPaths } from "../../src/index.js";
 
 /**
@@ -84,6 +84,7 @@ export function makeTestConfig(
     network: Object.freeze({ caCert: null, strictSsl: true, proxy: null }),
     // Hermetic: never probe the machine's power source.
     resources: Object.freeze({ onBattery: "normal" }),
+    lifecycle: DEFAULT_LIFECYCLE,
     source: null,
     sources: Object.freeze({}),
     ...overrides,

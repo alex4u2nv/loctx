@@ -36,6 +36,32 @@ function notice(rec: ProjectRecord, scoped: boolean): LifecycleNotice {
   });
 }
 
+/** `2026-11-20` from an ISO stamp; a phrase when the stamp is missing. */
+function sinceLabel(since: string | null): string {
+  return since === null || since.length < 10 ? "when it fell asleep" : since.slice(0, 10);
+}
+
+/**
+ * The one user-facing sentence for a notice (#596). The CLI prints it;
+ * the web client keeps a copy in `client/lib/lifecycle-text.ts` that a
+ * web unit test holds equal to this one.
+ */
+export function lifecycleNoticeText(
+  n: Pick<LifecycleNotice, "projectName" | "state" | "op" | "since" | "scoped">,
+): string {
+  const name = n.projectName;
+  if (n.op === "archiving") return `${name} is being archived; its files are not searched.`;
+  if (n.op === "restoring") return `${name} is being restored; repeat the search in a moment.`;
+  if (n.state === "archived") {
+    return n.scoped
+      ? `${name} is archived; restoring it now. Repeat the search in a moment.`
+      : `${name} is archived; its files are not searched. A search scoped to it restores it.`;
+  }
+  return n.scoped
+    ? `${name} is asleep; waking it now. Results come from the index as of ${sinceLabel(n.since)}.`
+    : `${name} is asleep; its results come from the index as of ${sinceLabel(n.since)}.`;
+}
+
 /**
  * Opted-in records only. The scoped project gets a notice when it is not
  * awake or has an op in flight; a `mode: "all"` search adds every

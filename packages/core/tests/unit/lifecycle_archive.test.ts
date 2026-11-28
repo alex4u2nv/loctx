@@ -629,6 +629,63 @@ describe("ProjectLifecycle.archive (#594)", () => {
 
 // ---- restore -------------------------------------------------------------
 
+/** The code `preflight` throws, or "ok". */
+function preflightCode(env: Env, id: ProjectId, verb: LifecycleVerb): string {
+  try {
+    env.lifecycle.preflight(id, verb);
+    return "ok";
+  } catch (err) {
+    if (err instanceof LifecycleError) return err.code;
+    throw err;
+  }
+}
+
+describe("ProjectLifecycle.preflight (#596)", () => {
+  it("throws what each verb would reject with, before anything changes", async () => {
+    let free = 0;
+    const env = await indexedEnv({ freeBytes: () => free });
+    const before = rowCounts(project.id);
+    expect(preflightCode(env, projectId("nope0000"), "archive")).toBe("not_found");
+    expect(preflightCode(env, project.id, "archive")).toBe("insufficient_disk");
+    expect(preflightCode(env, project.id, "restore")).toBe("wrong_state");
+    expect(preflightCode(env, project.id, "wake")).toBe("ok");
+    expect(preflightCode(env, project.id, "sleep")).toBe("ok");
+    env.state.markProjectRebuildPending(project.id);
+    free = Number.MAX_SAFE_INTEGER;
+    expect(preflightCode(env, project.id, "archive")).toBe("busy");
+    env.state.clearProjectRebuildPending(project.id);
+    expect(preflightCode(env, project.id, "archive")).toBe("ok");
+    // A preflight never moves anything.
+    expect(rowCounts(project.id)).toEqual(before);
+    expect(record(env)).toMatchObject({ lifecycle: "awake", lifecycleOp: null });
+    expect(archiveDirEntries()).toEqual([]);
+
+    await env.lifecycle.archive(project.id, { reason: "user" });
+    expect(preflightCode(env, project.id, "archive")).toBe("wrong_state");
+    expect(preflightCode(env, project.id, "sleep")).toBe("wrong_state");
+    free = 0;
+    expect(preflightCode(env, project.id, "restore")).toBe("insufficient_disk");
+    // A wake of an archived project checks restore's preconditions.
+    expect(preflightCode(env, project.id, "wake")).toBe("insufficient_disk");
+    free = Number.MAX_SAFE_INTEGER;
+    expect(preflightCode(env, project.id, "wake")).toBe("ok");
+  });
+
+  it("passes a call that would join the op in flight and refuses any other as busy", async () => {
+    const env = await indexedEnv();
+    const archiving = env.lifecycle.archive(project.id, { reason: "user" });
+    expect(preflightCode(env, project.id, "archive")).toBe("ok");
+    expect(preflightCode(env, project.id, "sleep")).toBe("busy");
+    expect(preflightCode(env, project.id, "restore")).toBe("busy");
+    await archiving;
+    const restoring = env.lifecycle.restore(project.id, { reason: "user" });
+    // wake joins an in-flight restore (#594 R16).
+    expect(preflightCode(env, project.id, "wake")).toBe("ok");
+    expect(preflightCode(env, project.id, "archive")).toBe("busy");
+    await restoring;
+  });
+});
+
 describe("ProjectLifecycle.restore (#594)", () => {
   it("restores every row and vector without embedding; FTS rows match fresh text ids (R5)", async () => {
     const env = await indexedEnv();

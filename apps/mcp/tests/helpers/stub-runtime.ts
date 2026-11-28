@@ -25,6 +25,7 @@ export function stubRuntime(overrides: Partial<Runtime> = {}): Runtime {
       embedding: { provider: "fake", model: "hash", normalize: true },
       watcher: { debounceMs: 300 },
       daemon: { port: 3000, hostname: "localhost" },
+      lifecycle: { mode: "suggest", sleepAfterDays: 7, archiveAfterDays: 30, diskBudgetMb: 0 },
     },
     discovery: {
       discoverProjects: () => projects,

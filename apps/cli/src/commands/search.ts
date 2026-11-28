@@ -6,6 +6,7 @@ import {
   createProjectActivity,
   DaemonHttpError,
   findSymbolUsages,
+  type LifecycleNotice,
   SearcherError,
 } from "@loctx/core";
 import type { Command } from "commander";
@@ -128,6 +129,7 @@ export function registerSearchCommands(program: Command): void {
             };
             results: ReadonlyArray<SearchResultRow>;
             warnings: ReadonlyArray<string>;
+            lifecycle?: ReadonlyArray<LifecycleNotice>;
           }>("/api/search", request);
           printSearchResponse(payload);
         },

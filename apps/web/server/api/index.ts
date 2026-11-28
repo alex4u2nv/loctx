@@ -4,7 +4,13 @@
  * /api/models/download) which stream NDJSON-style OpEvent lines.
  */
 
-import type { Config, ProjectLifecycle, Runtime, WatcherRegistry } from "@loctx/core";
+import type {
+  Config,
+  LifecycleScheduler,
+  ProjectLifecycle,
+  Runtime,
+  WatcherRegistry,
+} from "@loctx/core";
 import type { Hono } from "hono";
 import { createRebuildTracker } from "../lib/rebuild-tracker.js";
 import { mountAgentSetup } from "./agent-setup.js";
@@ -20,6 +26,7 @@ import { mountLogs } from "./logs.js";
 import { mountMcpTools } from "./mcp-tools.js";
 import { mountModels } from "./models.js";
 import { mountOps } from "./ops.js";
+import { mountProjectLifecycle } from "./project-lifecycle.js";
 import { mountProjects } from "./projects.js";
 import { mountQuality } from "./quality.js";
 import { mountSearch } from "./search.js";
@@ -33,14 +40,20 @@ export function mountApi(
   getRuntime: () => Promise<Runtime>,
   watcherRegistry?: WatcherRegistry,
   onConfigWrite?: () => void | Promise<void>,
-  lifecycle?: ProjectLifecycle,
+  /** The daemon's lifecycle service and scheduler (#593, #595); absent in bare harnesses. */
+  lifecycles: {
+    readonly lifecycle?: ProjectLifecycle;
+    readonly scheduler?: LifecycleScheduler;
+  } = {},
 ): void {
+  const { lifecycle, scheduler } = lifecycles;
   // Shared between /api/rebuild (writes) and /api/projects (reads). One
   // tracker per daemon process so all UIs hitting the same daemon see
   // the same rebuild progress.
   const rebuildTracker = createRebuildTracker();
-  mountStatus(app, config, getRuntime);
-  mountProjects(app, config, watcherRegistry, getRuntime, rebuildTracker, lifecycle);
+  mountStatus(app, config, getRuntime, lifecycle, scheduler);
+  mountProjects(app, config, watcherRegistry, getRuntime, rebuildTracker, lifecycle, scheduler);
+  mountProjectLifecycle(app, config, getRuntime, lifecycle, scheduler);
   mountSearch(app, config, getRuntime);
   mountEvents(app);
   mountDoctor(app, config, watcherRegistry);

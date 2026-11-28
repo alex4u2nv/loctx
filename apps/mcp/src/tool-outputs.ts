@@ -6,6 +6,9 @@
 import type {
   CodeHealth,
   DuplicateGroup,
+  LifecycleMode,
+  LifecycleState,
+  PersistedLifecycleOp,
   ProjectId,
   QualityReport,
   Runtime,
@@ -52,6 +55,22 @@ export interface ProjectStatusEntry {
   readonly marker?: string;
   /** Marker confidence group (#81). Active only. */
   readonly markerKind?: "git" | "ide" | "build";
+  /**
+   * Lifecycle record (#596) on active and known-inactive entries. `op`
+   * is the persisted op only (archiving / restoring); a daemon's
+   * in-memory wake is not visible here.
+   */
+  readonly lifecycle?: ProjectStatusLifecycle;
+}
+
+export interface ProjectStatusLifecycle {
+  readonly state: LifecycleState;
+  readonly op: PersistedLifecycleOp | null;
+  readonly pinned: boolean;
+  readonly lastActivityAt: string | null;
+  readonly changedAt: string | null;
+  /** Archive size; null unless archived. */
+  readonly archiveBytes: number | null;
 }
 
 /**
@@ -114,6 +133,8 @@ export interface StatusOutput {
    * approximate. Lets an agent see its own retrieval efficiency.
    */
   readonly value: UsageSummary;
+  /** Workspace lifecycle policy (#596): `lifecycle.mode` from config. */
+  readonly lifecycleMode: LifecycleMode;
 }
 
 export interface ExclusionRules {
