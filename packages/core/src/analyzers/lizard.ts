@@ -12,16 +12,20 @@
  * Lizard's CSV output (`lizard --csv <file>`) emits one row per
  * function:
  *
- *   NLOC,CCN,token,PARAM,length,location,filename,function_name,...
+ *   NLOC,CCN,token,PARAM,length,location,file,function,long_name,start,end
  *
- * We keep the columns we use and ignore the rest. Lizard versions
- * older than 1.17 omit some columns; the parser tolerates short rows.
+ * Lizard 1.23+ quotes the text fields (`long_name` carries the
+ * parameter list, commas included) and writes `location` as
+ * `name@from-to@file` (#598). Older versions wrote unquoted rows with
+ * a `file:from-to` location and no start/end columns; both shapes
+ * parse. We keep the columns we use and ignore the rest.
  */
 
 import { execFileAsync as exec } from "../proc.js";
 import { detectCommand } from "./rule-pack.js";
 
-export const LIZARD_VERSION = 1;
+/** Bumped to 2 in #598: v1 rows were stored empty by the old parser. */
+export const LIZARD_VERSION = 2;
 
 export interface LizardFunctionMetric {
   readonly name: string;
@@ -71,49 +75,104 @@ export async function runLizard(
 }
 
 /**
- * Parse lizard's CSV output. Each row's columns:
- *   NLOC, CCN, token, PARAM, length, location, file, function, …
- * `location` is `"file_path:line_from-line_to"`. We split on `:` and
- * `-` to extract line ranges. Empty lines and the header row (when
- * present) are dropped.
+ * Parse lizard's CSV output. Empty lines, `#` comment lines, the
+ * header row and any row `parseLizardRow` rejects are skipped; one bad
+ * row never fails the file.
  */
 export function parseLizardCsv(file: string, csv: string): LizardFileResult {
-  const functions: LizardFunctionMetric[] = [];
-  for (const raw of csv.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (line === "" || line.startsWith("#")) continue;
-    const cols = line.split(",");
-    if (cols.length < 8) continue;
-    const nloc = Number(cols[0]);
-    const ccn = Number(cols[1]);
-    const tokens = Number(cols[2]);
-    const parameters = Number(cols[3]);
-    if (!Number.isFinite(nloc) || !Number.isFinite(ccn)) continue;
-    const location = cols[5] ?? "";
-    const name = (cols[7] ?? "").trim();
-    const range = parseLocation(location);
-    if (range === null) continue;
-    functions.push({
-      name,
-      nloc,
-      ccn,
-      tokens,
-      parameters,
-      lineFrom: range.lineFrom,
-      lineTo: range.lineTo,
+  const functions = csv
+    .split(/\r?\n/)
+    .map((raw) => raw.trim())
+    .filter((line) => line !== "" && !line.startsWith("#"))
+    .flatMap((line) => {
+      const row = parseLizardRow(splitCsvLine(line));
+      return row === null ? [] : [row.metric];
     });
-  }
   return Object.freeze({ file, functions: Object.freeze(functions) });
 }
 
-function parseLocation(loc: string): { lineFrom: number; lineTo: number } | null {
-  // Lizard's CSV mode emits the function range as the 6th column in
-  // the form "<file>:<from>-<to>"; older versions drop the file
-  // prefix. Pull the last colon-separated chunk and split on `-`.
-  const after = loc.includes(":") ? loc.slice(loc.lastIndexOf(":") + 1) : loc;
-  const [from, to] = after.split("-");
-  const lineFrom = Number(from);
-  const lineTo = Number(to);
-  if (!Number.isFinite(lineFrom) || !Number.isFinite(lineTo)) return null;
-  return { lineFrom, lineTo };
+/**
+ * Parse one split lizard CSV row. Columns:
+ *   0 NLOC, 1 CCN, 2 token, 3 PARAM, 4 length, 5 location, 6 file,
+ *   7 function, 8 long_name, 9 start, 10 end
+ * The line range comes from columns 9 and 10 when both are numeric,
+ * otherwise from the location. Null when the row is short, a metric is
+ * non-numeric, or no line range can be found.
+ */
+export function parseLizardRow(
+  cols: ReadonlyArray<string>,
+): { file: string; metric: LizardFunctionMetric } | null {
+  if (cols.length < 8) return null;
+  const nloc = toCount(cols[0]);
+  const ccn = toCount(cols[1]);
+  const tokens = toCount(cols[2]);
+  const parameters = toCount(cols[3]);
+  if (nloc === null || ccn === null || tokens === null || parameters === null) return null;
+  const range = columnRange(cols[9], cols[10]) ?? parseLocation(cols[5] ?? "");
+  if (range === null) return null;
+  return {
+    file: cols[6] ?? "",
+    metric: { name: (cols[7] ?? "").trim(), nloc, ccn, tokens, parameters, ...range },
+  };
+}
+
+type LineRange = { lineFrom: number; lineTo: number };
+
+/** Non-negative integer from a CSV cell; null when the cell is absent or not one. */
+function toCount(cell: string | undefined): number | null {
+  const trimmed = (cell ?? "").trim();
+  return /^\d+$/.test(trimmed) ? Number(trimmed) : null;
+}
+
+function columnRange(start: string | undefined, end: string | undefined): LineRange | null {
+  const lineFrom = toCount(start);
+  const lineTo = toCount(end);
+  return lineFrom === null || lineTo === null ? null : { lineFrom, lineTo };
+}
+
+/**
+ * Location shapes, tried in order: lizard 1.23+ `name@from-to@file`,
+ * legacy `file:from-to`, bare `from-to`.
+ */
+const LOCATION_PATTERNS: ReadonlyArray<RegExp> = [
+  /@(\d+)-(\d+)@/,
+  /:(\d+)-(\d+)$/,
+  /^(\d+)-(\d+)$/,
+];
+
+function parseLocation(loc: string): LineRange | null {
+  const trimmed = loc.trim();
+  for (const pattern of LOCATION_PATTERNS) {
+    const m = pattern.exec(trimmed);
+    if (m !== null) return { lineFrom: Number(m[1]), lineTo: Number(m[2]) };
+  }
+  return null;
+}
+
+/**
+ * Split one CSV line per RFC 4180: fields may be wrapped in double
+ * quotes, a quoted field may contain commas, and `""` inside a quoted
+ * field is a literal quote. Lizard never emits newlines inside a
+ * field, so rows are split on line breaks before this runs.
+ */
+export function splitCsvLine(line: string): string[] {
+  const fields: string[] = [];
+  let field = "";
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quoted) {
+      if (ch !== '"') field += ch;
+      else if (line[i + 1] === '"') {
+        field += '"';
+        i++;
+      } else quoted = false;
+    } else if (ch === '"') quoted = true;
+    else if (ch === ",") {
+      fields.push(field);
+      field = "";
+    } else field += ch;
+  }
+  fields.push(field);
+  return fields;
 }

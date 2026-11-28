@@ -47,6 +47,14 @@
   (#583); existing orphans are swept by the next maintenance pass.
 - The watcher reuses its cached ignore filter for each file event
   instead of rebuilding it from the ignore files every time (#584).
+- Lizard complexity data is no longer empty (#598). The parser could
+  not read the quoted, `name@from-to@file` CSV that lizard 1.23 and
+  later emit, so every stored lizard result had no functions. The
+  first daemon start after upgrading re-runs lizard on every file
+  (analyzer version 2). Quality findings and Code Health scores will
+  change: `quality/long-params` now uses lizard's parameter counts and
+  `quality/deep-nesting` can escalate to a warning on high cyclomatic
+  complexity.
 
 ## [0.7.0] - 2026-09-30
 
