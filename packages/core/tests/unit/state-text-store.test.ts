@@ -1,8 +1,9 @@
 /**
  * Single text store (#587): chunk_text holds the only copy of chunk text,
- * chunks_fts is contentless-delete keyed by chunk_text.id, and the v12 to
- * v13 migration runs per-rung in an IMMEDIATE transaction behind a disk
- * headroom check.
+ * chunks_fts indexes it keyed by chunk_text.id (contentless-delete in
+ * v13, external-content over chunk_text since v15, #610), and the v12 to
+ * v13 and v14 to v15 migrations run per-rung in an IMMEDIATE transaction
+ * behind a disk headroom check.
  */
 
 import { join } from "node:path";
@@ -16,6 +17,7 @@ import {
   SCHEMA_VERSION,
   StateStore,
 } from "../../src/storage/state.js";
+import { checkFtsIntegrity, ftsStats } from "../helpers/fts.js";
 import { mkTmpDir, rmTmpDir } from "../helpers/tmp.js";
 
 // statfsSync is the headroom check's only view of the disk; the test can
@@ -96,7 +98,7 @@ function chunk(
   };
 }
 
-describe("chunk_text + contentless chunks_fts (#587)", () => {
+describe("chunk_text + chunks_fts (#587, #610)", () => {
   it("replaceChunks writes one chunks, chunk_text and FTS row for a repeated chunk_id", () => {
     const store = new StateStore(join(tmp, "state.db"));
     store.upsertProject({ id: P1, name: "p1", root: join(tmp, "p1") });
@@ -106,6 +108,7 @@ describe("chunk_text + contentless chunks_fts (#587)", () => {
       chunk(fid, P1, "a.ts", "dup", "second copy of zebra"),
     ]);
     const db = rawOf(store);
+    checkFtsIntegrity(db);
     expect(count(db, "chunks")).toBe(1);
     expect(count(db, "chunk_text")).toBe(1);
     expect(count(db, "chunks_fts")).toBe(1);
@@ -114,16 +117,20 @@ describe("chunk_text + contentless chunks_fts (#587)", () => {
     store.close();
   });
 
-  it("per-file and per-project FTS deletes are rowid lookups, never FTS scans", () => {
+  it("per-file and per-project FTS deletes are index lookups, never scans", () => {
     const store = new StateStore(join(tmp, "state.db"));
     const db = rawOf(store);
+    // #610: the FTS5 'delete' command takes rowid + values, so the plan is
+    // just the SELECT that reads them; no step may scan a table.
     const fileSql = QUERIES["delete_chunks_fts_for_file"] ?? "";
-    const filePlan = plan(db, fileSql, ["f"]).join("\n");
-    expect(filePlan).toMatch(/chunks_fts VIRTUAL TABLE INDEX \d+:=/);
-    expect(filePlan).toContain("idx_chunks_file (file_id=?)");
-    const projectPlan = plan(db, QUERIES["delete_chunks_fts_for_project"] ?? "", ["p"]).join("\n");
-    expect(projectPlan).toMatch(/chunks_fts VIRTUAL TABLE INDEX \d+:=/);
-    expect(projectPlan).toContain("idx_files_project (project_id=?)");
+    const filePlan = plan(db, fileSql, ["f"]);
+    expect(filePlan).toEqual([
+      "SEARCH c USING INDEX idx_chunks_file (file_id=?)",
+      "SEARCH t USING INDEX sqlite_autoindex_chunk_text_1 (chunk_id=?)",
+    ]);
+    const projectPlan = plan(db, QUERIES["delete_chunks_fts_for_project"] ?? "", ["p"]);
+    expect(projectPlan.join("\n")).toContain("idx_files_project (project_id=?)");
+    expect(projectPlan.join("\n")).not.toMatch(/\bSCAN\b/);
     // R3: no statement filters chunks_fts on a non-rowid column.
     for (const [name, sql] of Object.entries(QUERIES)) {
       if (name.startsWith("schema_v")) continue;
@@ -166,7 +173,9 @@ describe("chunk_text + contentless chunks_fts (#587)", () => {
     );
     store.replaceChunks(b, [chunk(b, P1, "b.ts", "b0", "banana split")]);
     store.deleteFile(P1, "a.ts");
+    checkFtsIntegrity(rawOf(store));
     rawOf(store).exec("VACUUM");
+    checkFtsIntegrity(rawOf(store));
     const hits = store.searchLexical({ query: "banana" });
     expect(hits.map((h) => [h.chunkId, h.relPath, h.document])).toEqual([
       ["b0", "b.ts", "banana split"],
@@ -185,10 +194,12 @@ describe("chunk_text + contentless chunks_fts (#587)", () => {
     store.replaceChunks(f2, [chunk(f2, P2, "a.ts", "two", "shared word")]);
     const db = rawOf(store);
     store.purgeProjectContents(P1);
+    checkFtsIntegrity(db);
     expect(count(db, "chunk_text")).toBe(1);
     expect(count(db, "chunks_fts")).toBe(1);
     expect(store.searchLexical({ query: "shared" }).map((h) => h.chunkId)).toEqual(["two"]);
     store.deleteProject(P2);
+    checkFtsIntegrity(db);
     expect(count(db, "chunk_text")).toBe(0);
     expect(count(db, "chunks_fts")).toBe(0);
     store.close();
@@ -283,8 +294,9 @@ describe("schema v12 -> v13 migration (#587)", () => {
     expect(sha("fb")).toBe("");
     expect(sha("fa")).toBe("sha-a");
     expect(columns(db, "chunks_fts")).toEqual(["document", "symbols"]);
+    // v15 (#610) replaces the contentless table with an external-content one.
     expect(db.prepare("SELECT sql FROM sqlite_master WHERE name = 'chunks_fts'").get()).toEqual({
-      sql: expect.stringMatching(/contentless_delete\s*=\s*1/),
+      sql: expect.stringMatching(/content\s*=\s*'chunk_text'/),
     });
     // busy_timeout is back to better-sqlite3's default after migrating.
     expect(db.pragma("busy_timeout", { simple: true })).toBe(5000);
@@ -351,5 +363,176 @@ describe("schema v12 -> v13 migration (#587)", () => {
     expect(count(rawOf(second), "chunk_text")).toBe(2);
     first.close();
     second.close();
+  });
+});
+
+// ---- migration v14 -> v15 (#610) ----------------------------------------
+
+/** #587's contentless-delete layout, as schema_v13 created it. */
+const CONTENTLESS_FTS = `CREATE VIRTUAL TABLE chunks_fts USING fts5(
+  document, symbols, content = '', contentless_delete = 1, tokenize = 'porter unicode61')`;
+
+const V14_CHUNKS: ReadonlyArray<{ id: string; symbols: string[]; document: string }> = [
+  { id: "k1", symbols: ["parseRun", "ParseEngine"], document: "parse the token stream" },
+  { id: "k2", symbols: [], document: "cache the token stream with retries" },
+  { id: "k3", symbols: ["cacheRun"], document: "cache entries expire after a delay" },
+];
+
+function v14Chunks(fid: FileId): ChunkInsert[] {
+  return V14_CHUNKS.map((c) => ({
+    ...chunk(fid, P1, "a.ts", c.id, c.document),
+    symbols: c.symbols,
+  }));
+}
+
+/**
+ * A v14 database as #587 + #592 left it: chunk_text without symbols and a
+ * contentless chunks_fts whose statistics were inflated by three re-index
+ * passes (delete + re-insert of every FTS row, the pre-#610 protocol).
+ */
+function buildV14(dbPath: string): void {
+  const store = new StateStore(dbPath);
+  store.upsertProject({ id: P1, name: "p1", root: join(tmp, "p1") });
+  const fid = seedFile(store, P1, "a.ts");
+  store.replaceChunks(fid, v14Chunks(fid));
+  store.close();
+  const raw = new Database(dbPath);
+  raw.exec("DROP TABLE chunks_fts; ALTER TABLE chunk_text DROP COLUMN symbols;");
+  raw.exec(CONTENTLESS_FTS);
+  const rows = raw
+    .prepare(
+      "SELECT t.id, t.document, COALESCE(c.symbols, '') AS symbols FROM chunk_text t JOIN chunks c ON c.chunk_id = t.chunk_id",
+    )
+    .all() as Array<{ id: number; document: string; symbols: string }>;
+  const ins = raw.prepare("INSERT INTO chunks_fts (rowid, document, symbols) VALUES (?, ?, ?)");
+  const del = raw.prepare("DELETE FROM chunks_fts WHERE rowid = ?");
+  for (const r of rows) ins.run(r.id, r.document, r.symbols);
+  for (let pass = 0; pass < 3; pass++) {
+    for (const r of rows) {
+      del.run(r.id);
+      ins.run(r.id, r.document, r.symbols);
+    }
+  }
+  raw.exec("PRAGMA user_version = 14");
+  raw.close();
+}
+
+/** Ranks + statistics of the v14 fixture as a fresh v15 store indexes it. */
+function freshV15Reference(): { stats: number[]; ranks: unknown[] } {
+  const store = new StateStore(join(tmp, "reference.db"));
+  store.upsertProject({ id: P1, name: "p1", root: join(tmp, "p1") });
+  const fid = seedFile(store, P1, "a.ts");
+  store.replaceChunks(fid, v14Chunks(fid));
+  const out = { stats: ftsStats(rawOf(store)), ranks: lexicalRanks(store) };
+  store.close();
+  return out;
+}
+
+function lexicalRanks(store: StateStore): unknown[] {
+  return ["token", "cache OR parseRun", "stream"].map((query) =>
+    store.searchLexical({ query }).map((h) => [h.chunkId, h.rank]),
+  );
+}
+
+const ftsSql = (db: Raw): string =>
+  (db.prepare("SELECT sql FROM sqlite_master WHERE name = 'chunks_fts'").get() as { sql: string })
+    .sql;
+
+describe("schema v14 -> v15 migration (#610)", () => {
+  it("rebuilds the contentless table as external content with exact statistics", () => {
+    const dbPath = join(tmp, "state.db");
+    buildV14(dbPath);
+    const before = new Database(dbPath);
+    // The pre-#610 drift this rung repairs: 3 rows counted as 12.
+    expect(ftsStats(before)[0]).toBe(12);
+    before.close();
+    const reference = freshV15Reference();
+
+    const store = new StateStore(dbPath);
+    const db = rawOf(store);
+    expect(SCHEMA_VERSION).toBe(15);
+    expect(userVersion(db)).toBe(15);
+    expect(ftsSql(db)).toMatch(/content\s*=\s*'chunk_text'/);
+    expect(ftsSql(db)).toMatch(/content_rowid\s*=\s*'id'/);
+    expect(columns(db, "chunk_text")).toEqual(["id", "chunk_id", "document", "symbols"]);
+    expect(db.prepare("SELECT chunk_id, symbols FROM chunk_text ORDER BY chunk_id").all()).toEqual([
+      { chunk_id: "k1", symbols: "parseRun,ParseEngine" },
+      { chunk_id: "k2", symbols: "" },
+      { chunk_id: "k3", symbols: "cacheRun" },
+    ]);
+    checkFtsIntegrity(db);
+    expect(ftsStats(db)).toEqual(reference.stats);
+    expect(lexicalRanks(store)).toEqual(reference.ranks);
+    // Writes after the upgrade keep the statistics exact.
+    const fid = toFileId("p1:a.ts") as FileId;
+    for (let i = 0; i < 3; i++) store.replaceChunks(fid, v14Chunks(fid));
+    checkFtsIntegrity(db);
+    expect(ftsStats(db)).toEqual(reference.stats);
+    expect(lexicalRanks(store)).toEqual(reference.ranks);
+    store.close();
+  });
+
+  it("v11 straight to v15 ends in the same state as a v14 upgrade", () => {
+    const dbPath = join(tmp, "state.db");
+    buildV12(dbPath);
+    const raw = new Database(dbPath);
+    raw.exec("PRAGMA user_version = 11");
+    raw.close();
+    const store = new StateStore(dbPath);
+    const db = rawOf(store);
+    expect(userVersion(db)).toBe(15);
+    expect(ftsSql(db)).toMatch(/content\s*=\s*'chunk_text'/);
+    expect(
+      db.prepare("SELECT chunk_id, document, symbols FROM chunk_text ORDER BY chunk_id").all(),
+    ).toEqual([
+      { chunk_id: "c1", document: "the quick fox", symbols: "alphaSym" },
+      { chunk_id: "c2", document: "lazy dog sleeps", symbols: "" },
+    ]);
+    checkFtsIntegrity(db);
+    expect(ftsStats(db)[0]).toBe(2);
+    expect(store.searchLexical({ query: "alphaSym" }).map((h) => h.chunkId)).toEqual(["c1"]);
+    expect(store.searchLexical({ query: "orphan" })).toEqual([]);
+    store.close();
+  });
+
+  it("rerunning over a v15 DB (user_version walked back to 14 or 12) skips the rungs", () => {
+    const dbPath = join(tmp, "state.db");
+    buildV14(dbPath);
+    const first = new StateStore(dbPath);
+    const stats = ftsStats(rawOf(first));
+    const ranks = lexicalRanks(first);
+    first.close();
+    for (const walkedBack of [14, 12]) {
+      const raw = new Database(dbPath);
+      raw.exec(`PRAGMA user_version = ${walkedBack}`);
+      raw.close();
+      const store = new StateStore(dbPath);
+      const db = rawOf(store);
+      expect(userVersion(db)).toBe(15);
+      checkFtsIntegrity(db);
+      expect(ftsStats(db)).toEqual(stats);
+      expect(lexicalRanks(store)).toEqual(ranks);
+      expect(count(db, "chunk_text")).toBe(3);
+      store.close();
+    }
+  });
+
+  it("refuses with MigrationHeadroomError and leaves the v14 database unchanged", () => {
+    const dbPath = join(tmp, "state.db");
+    buildV14(dbPath);
+    disk.bavail = 0;
+    expect(() => new StateStore(dbPath)).toThrow(MigrationHeadroomError);
+    expect(() => new StateStore(dbPath)).toThrow(/schema 15.*free disk/s);
+    const raw = new Database(dbPath);
+    expect(userVersion(raw)).toBe(14);
+    expect(ftsSql(raw)).toMatch(/contentless_delete\s*=\s*1/);
+    expect(columns(raw, "chunk_text")).toEqual(["id", "chunk_id", "document"]);
+    expect(ftsStats(raw)[0]).toBe(12);
+    raw.close();
+    disk.bavail = null;
+    const store = new StateStore(dbPath);
+    expect(userVersion(rawOf(store))).toBe(15);
+    checkFtsIntegrity(rawOf(store));
+    store.close();
   });
 });

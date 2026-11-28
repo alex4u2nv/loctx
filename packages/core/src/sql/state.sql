@@ -332,6 +332,32 @@ UPDATE projects
        lifecycle_changed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
  WHERE last_activity_at IS NULL;
 
+-- :name schema_v15
+-- External-content chunks_fts (#610). #587's contentless-delete table
+-- never decremented its row count or token totals on delete, so bm25()
+-- statistics grew with every re-indexed chunk. An external-content table
+-- over chunk_text keeps them exact, provided every delete issues the FTS5
+-- 'delete' command with the values that were indexed: those are read
+-- back from chunk_text itself, so chunk_text carries the indexed symbols
+-- string ('' when the chunk has none, as #587 indexed it). Text is still
+-- stored once; the FTS table holds only the index.
+-- Runs inside one IMMEDIATE transaction (StateStore.migrate).
+ALTER TABLE chunk_text ADD COLUMN symbols TEXT NOT NULL DEFAULT '';
+-- Text whose chunk is gone is unreachable by every query, but 'rebuild'
+-- would index it and skew the statistics. Normally none exist.
+DELETE FROM chunk_text
+WHERE NOT EXISTS (SELECT 1 FROM chunks c WHERE c.chunk_id = chunk_text.chunk_id);
+UPDATE chunk_text SET symbols = c.symbols
+FROM chunks c
+WHERE c.chunk_id = chunk_text.chunk_id AND c.symbols IS NOT NULL AND c.symbols <> '';
+DROP TABLE chunks_fts;
+CREATE VIRTUAL TABLE chunks_fts USING fts5(
+    document, symbols,
+    content = 'chunk_text', content_rowid = 'id',
+    tokenize = 'porter unicode61'
+);
+INSERT INTO chunks_fts (chunks_fts) VALUES ('rebuild');
+
 -- :name pragma_enable_foreign_keys
 PRAGMA foreign_keys = ON;
 
@@ -527,12 +553,14 @@ WHERE file_id = ?
 ORDER BY start_line;
 
 -- :name insert_chunk_text
--- The one copy of a chunk's body (#587). id is the chunks_fts rowid.
-INSERT INTO chunk_text (chunk_id, document) VALUES (?, ?);
+-- The one copy of a chunk's body (#587). id is the chunks_fts rowid;
+-- document and symbols are the chunks_fts content columns (#610) and
+-- must be exactly what insert_chunk_fts indexes.
+INSERT INTO chunk_text (chunk_id, document, symbols) VALUES (?, ?, ?);
 
 -- :name delete_chunk_text_for_file
--- Run after delete_chunks_fts_for_file (which finds FTS rows through
--- these rows) and before delete_chunks_for_file (which this joins).
+-- Run after delete_chunks_fts_for_file (which reads the indexed values
+-- from these rows) and before delete_chunks_for_file (which this joins).
 DELETE FROM chunk_text WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE file_id = ?);
 
 -- :name delete_chunk_text_for_project
@@ -542,23 +570,30 @@ DELETE FROM chunk_text WHERE chunk_id IN (
 );
 
 -- :name insert_chunk_fts
--- rowid = chunk_text.id. Contentless: the FTS table keeps only the index.
+-- rowid = chunk_text.id; same values as that chunk_text row (#610).
+-- External content: the FTS table keeps only the index.
 INSERT INTO chunks_fts (rowid, document, symbols) VALUES (?, ?, ?);
 
 -- :name delete_chunks_fts_for_file
--- Rowid lookups through idx_chunks_file and chunk_text's unique index;
--- never a scan of the FTS table (#587).
-DELETE FROM chunks_fts WHERE rowid IN (
-  SELECT t.id FROM chunks c JOIN chunk_text t ON t.chunk_id = c.chunk_id WHERE c.file_id = ?
-);
+-- FTS5 'delete' command (#610): removes exactly the tokens indexed for
+-- each row, so the row count and token totals bm25() uses stay exact.
+-- The values come from chunk_text, the content table, so they are the
+-- ones insert_chunk_fts indexed. Must run before chunk_text changes.
+-- Driven by idx_chunks_file and chunk_text's unique index; never a scan
+-- of chunks_fts or chunk_text.
+INSERT INTO chunks_fts (chunks_fts, rowid, document, symbols)
+SELECT 'delete', t.id, t.document, t.symbols
+FROM chunks c JOIN chunk_text t ON t.chunk_id = c.chunk_id
+WHERE c.file_id = ?;
 
 -- :name delete_chunks_fts_for_project
-DELETE FROM chunks_fts WHERE rowid IN (
-  SELECT t.id FROM files f
-  JOIN chunks c ON c.file_id = f.file_id
-  JOIN chunk_text t ON t.chunk_id = c.chunk_id
-  WHERE f.project_id = ?
-);
+-- Same protocol as delete_chunks_fts_for_file, through idx_files_project.
+INSERT INTO chunks_fts (chunks_fts, rowid, document, symbols)
+SELECT 'delete', t.id, t.document, t.symbols
+FROM files f
+JOIN chunks c ON c.file_id = f.file_id
+JOIN chunk_text t ON t.chunk_id = c.chunk_id
+WHERE f.project_id = ?;
 
 -- :name probe_fts5_match
 -- Benign FTS5 MATCH used by `loctx doctor` to confirm SQLite was built
@@ -570,6 +605,16 @@ SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH '_loctx_probe_' LIMIT 1;
 
 -- :name probe_fts5_count
 SELECT count(*) AS n FROM chunks_fts;
+
+-- :name fts_integrity_check
+-- Verifies the index against itself and (rank = 1) against chunk_text
+-- (#610). Throws SQLITE_CORRUPT_VTAB when a 'delete' was issued with the
+-- wrong values or a chunk_text row is missing from the index.
+INSERT INTO chunks_fts (chunks_fts, rank) VALUES ('integrity-check', 1);
+
+-- :name fts_optimize
+-- Merges every segment into one and drops 'delete' markers (#610).
+INSERT INTO chunks_fts (chunks_fts) VALUES ('optimize');
 
 -- :name delete_chunks_for_project
 DELETE FROM chunks WHERE file_id IN (SELECT file_id FROM files WHERE project_id = ?);

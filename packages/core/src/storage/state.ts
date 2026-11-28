@@ -64,7 +64,7 @@ import type {
   SymbolRefHit,
 } from "./state-types.js";
 
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 15;
 
 /** Snapshots kept per project by recordProjectHealth (#health). */
 export const HEALTH_HISTORY_KEEP = 100;
@@ -84,6 +84,15 @@ export class SchemaTooNewError extends Error {}
  * transaction; the database is left exactly as it was.
  */
 export class MigrationHeadroomError extends Error {}
+
+/**
+ * Raised by {@link StateStore.probeFts5} when `chunks_fts` is queryable
+ * but fails the FTS5 integrity check against chunk_text (#610): an FTS
+ * `'delete'` was issued with values other than the indexed ones, or the
+ * index and its content table disagree. Lexical ranking is then wrong
+ * until the index is rebuilt.
+ */
+export class FtsIntegrityError extends Error {}
 
 const QUERIES = loadQueries("../sql/state.sql", import.meta.url);
 
@@ -195,6 +204,17 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
       { table: "projects", column: "archive_bytes" },
     ],
   },
+  // External-content chunks_fts over chunk_text (#610): BM25 statistics
+  // stay exact across deletes. Adds chunk_text.symbols, drops the
+  // contentless table and rebuilds the index from chunk_text in one
+  // transaction, so it checks disk headroom first. The rung is atomic, so
+  // the added column alone tells a walk-back that it already ran.
+  {
+    version: 15,
+    section: "schema_v15",
+    isApplied: (p) => p.columnExists("chunk_text", "symbols"),
+    checkDiskHeadroom: true,
+  },
 ];
 
 /** better-sqlite3's default busy timeout; restored after migrate(). */
@@ -269,7 +289,11 @@ export class StateStore {
    *   1. sweep enrichment rows whose file no longer exists,
    *   2. `VACUUM` when more than {@link VACUUM_FREE_RATIO} of the file is
    *      free pages (deletes never shrink the file on their own),
-   *   3. `PRAGMA optimize` + a truncating WAL checkpoint.
+   *   3. FTS5 `'optimize'` on chunks_fts, once per pass (#610): merges
+   *      the index into one segment and drops the `'delete'` markers
+   *      every re-index leaves behind, before the free-page check so a
+   *      VACUUM can reclaim the pages it frees,
+   *   4. `PRAGMA optimize` + a truncating WAL checkpoint.
    *
    * Synchronous like everything else on better-sqlite3: a `VACUUM`
    * rewrites the whole database and blocks the event loop while it
@@ -279,6 +303,7 @@ export class StateStore {
   maintain(): StateMaintenanceResult {
     const beforeBytes = this.diskBytes();
     const orphanEnrichments = this.write("delete_orphan_file_enrichments").changes;
+    this.write("fts_optimize");
     const pages = Number(this.db.pragma("page_count", { simple: true }));
     const free = Number(this.db.pragma("freelist_count", { simple: true }));
     const vacuumed = pages > 0 && free / pages > VACUUM_FREE_RATIO;
@@ -965,9 +990,12 @@ export class StateStore {
         // `changes`, not lastInsertRowid, which an ignored insert leaves
         // at the previous row's value.
         if (inserted.changes === 1) {
-          const text = insertText.run(c.chunkId, c.document);
-          // FTS5 has no nullable distinction; pass empty strings rather than NULL.
-          insertFts.run(text.lastInsertRowid, c.document, symbolsJoined ?? "");
+          // FTS5 has no nullable distinction; index '' rather than NULL. The
+          // chunk_text row carries the same values: the FTS 'delete' command
+          // reads them back from it and must see exactly what was indexed (#610).
+          const ftsSymbols = symbolsJoined ?? "";
+          const text = insertText.run(c.chunkId, c.document, ftsSymbols);
+          insertFts.run(text.lastInsertRowid, c.document, ftsSymbols);
         }
         if (c.symbolRefs !== undefined) {
           for (const ref of c.symbolRefs) {
@@ -1039,11 +1067,25 @@ export class StateStore {
    * embedded/musl builds drop it), or if a power-loss left the virtual
    * table corrupt. Returns the chunks_fts row count on success; throws
    * the underlying SQLite error verbatim on failure so doctor can
-   * render an actionable message.
+   * render an actionable message, or {@link FtsIntegrityError} when the
+   * table answers queries but fails the FTS5 integrity check (#610).
    */
   probeFts5(): { rows: number } {
     this.prepare("probe_fts5_match").get();
     const row = this.readOne<{ n: number }>("probe_fts5_count");
+    // #610: queryable is not the same as consistent. The integrity check
+    // reads the whole index and chunk_text once; doctor-only cost. Only a
+    // corruption verdict is an integrity failure; anything else (a busy
+    // daemon holding the write lock) propagates as a plain probe error.
+    try {
+      this.write("fts_integrity_check");
+    } catch (err) {
+      const code = (err as { code?: unknown }).code;
+      if (typeof code === "string" && code.startsWith("SQLITE_CORRUPT")) {
+        throw new FtsIntegrityError((err as Error).message);
+      }
+      throw err;
+    }
     return { rows: row?.n ?? 0 };
   }
 

@@ -62,7 +62,8 @@ export interface ChunkState {
  *
  *   - inherits from {@link ChunkState}: chunk_id, file_id, lines, kind, symbols
  *   - `document`   — chunk body, stored once in chunk_text and indexed
- *                    (not stored) by the contentless chunks_fts (#587)
+ *                    (not stored) by the external-content chunks_fts
+ *                    (#587, #610)
  *   - `projectId`  — for the chunk's symbol_refs rows
  *   - `relPath`    — carried for callers; scoped queries read rel_path
  *                    from `files`

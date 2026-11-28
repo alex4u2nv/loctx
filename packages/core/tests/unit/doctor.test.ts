@@ -5,9 +5,12 @@
 
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../../src/config.js";
 import { type DoctorCheck, runDoctorChecks, worstStatus } from "../../src/doctor.js";
+import { projectId, fileId as toFileId } from "../../src/models.js";
+import { StateStore } from "../../src/storage/state.js";
 import { mkTmpDir, rmTmpDir } from "../helpers/tmp.js";
 
 let tmp: string;
@@ -62,6 +65,76 @@ describe("runDoctorChecks (#470)", () => {
     const checks = await runDoctorChecks(config);
     expect(byName(checks, "path:logsDir")?.status).toBe("error");
     expect(byName(checks, "path:logsDir")?.detail).toMatch(/not a directory/);
+  });
+});
+
+describe("doctor fts5 probe: integrity check (#610 R5)", () => {
+  /** A state DB with one indexed chunk at the configured path. */
+  function seedState(path: string): void {
+    const store = new StateStore(path);
+    const pid = projectId("p1");
+    const fid = toFileId("p1:a.ts");
+    store.upsertProject({ id: pid, name: "p1", root: join(tmp, "p1") });
+    store.upsertFile({
+      fileId: fid,
+      projectId: pid,
+      relPath: "a.ts",
+      size: 1,
+      mtime: 1,
+      contentSha: "sha",
+      indexedAt: "2026-01-01T00:00:00.000Z",
+      embeddingIdentity: "fake|hash|d=16|n=1",
+      error: null,
+    });
+    store.replaceChunks(fid, [
+      {
+        chunkId: "c1",
+        fileId: fid,
+        projectId: pid,
+        relPath: "a.ts",
+        startLine: 1,
+        endLine: 2,
+        kind: "function",
+        symbols: ["parseRun"],
+        document: "parse the token stream",
+      },
+    ]);
+    store.close();
+  }
+
+  it("is ok on a consistent index", async () => {
+    const config = loadConfig();
+    seedState(config.paths.stateDb);
+    const fts = byName(await runDoctorChecks(config), "fts5");
+    expect(fts?.status).toBe("ok");
+    expect(fts?.detail).toMatch(/1 rows indexed/);
+  });
+
+  it("errors with the rebuild fix when an FTS 'delete' was issued with the wrong text", async () => {
+    const config = loadConfig();
+    seedState(config.paths.stateDb);
+    const raw = new Database(config.paths.stateDb);
+    const { id } = raw.prepare("SELECT id FROM chunk_text").get() as { id: number };
+    raw
+      .prepare(
+        "INSERT INTO chunks_fts(chunks_fts, rowid, document, symbols) VALUES('delete', ?, 'wrong text', 'parseRun')",
+      )
+      .run(id);
+    raw.close();
+
+    const fts = byName(await runDoctorChecks(config), "fts5");
+    expect(fts?.status).toBe("error");
+    expect(fts?.detail).toMatch(/integrity check failed/);
+    expect(fts?.detail).toContain(
+      `sqlite3 "${config.paths.stateDb}" "INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')"`,
+    );
+    expect(fts?.detail).toMatch(/loctx reset index --force/);
+
+    // The documented fix works: after 'rebuild' the probe is ok again.
+    const fix = new Database(config.paths.stateDb);
+    fix.exec("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')");
+    fix.close();
+    expect(byName(await runDoctorChecks(config), "fts5")?.status).toBe("ok");
   });
 });
 

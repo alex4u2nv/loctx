@@ -25,7 +25,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { fileIdFor } from "../../src/discovery-ids.js";
 import { FakeEmbeddingProvider } from "../../src/embeddings/index.js";
 import { loadFilteringRules, ProjectFilter } from "../../src/filtering.js";
@@ -48,7 +48,15 @@ import {
   type VectorRecord,
   type VectorStore,
 } from "../../src/storage/vectors.js";
+import { auditFtsIntegrity } from "../helpers/fts.js";
 import { mkTmpDir, rmTmpDir } from "../helpers/tmp.js";
+
+// #610 R5: FTS integrity check after every chunks_fts write in this file.
+let stopFtsAudit: () => void;
+beforeAll(async () => {
+  stopFtsAudit = await auditFtsIntegrity();
+});
+afterAll(() => stopFtsAudit());
 
 class SimulatedCrash extends Error {}
 

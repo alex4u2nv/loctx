@@ -5,24 +5,32 @@
  * embed calls and zero files re-indexed; edits, additions and deletions
  * made while archived are the only work the restore reconcile does.
  *
- * Scores: vector-mode results match exactly (ids, order, scores). Hybrid
- * results match in everything but the fused score, because BM25 in the
- * #587 contentless_delete FTS5 table is history-dependent: a DELETE does
- * not take the row's tokens out of the table's averages record, so any
- * delete + re-insert (this round trip, or an ordinary re-index) shifts
- * every BM25 value. Verified on the bundled SQLite; see the #594 notes.
+ * Scores: vector-mode and hybrid results match exactly, fused scores
+ * included (#610 R9). Under #587's contentless-delete FTS5 table they
+ * could not: a DELETE never took the row's tokens out of the averages
+ * record, so the round trip shifted every BM25 value. The external-content
+ * table with the FTS5 'delete' command keeps those statistics exact.
  */
 
 import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type Database from "better-sqlite3";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildRuntime, type Runtime } from "../../src/container.js";
 import { ProjectLifecycle } from "../../src/lifecycle/service.js";
 import { NO_WATCHERS } from "../../src/lifecycle/types.js";
 import type { Project } from "../../src/models.js";
 import { type SearchResponse, WorkspaceSearcher } from "../../src/retrieval/searcher.js";
 import { makeTestConfig } from "../helpers/config.js";
+import { auditFtsIntegrity, ftsStats } from "../helpers/fts.js";
 import { mkTmpDir, rmTmpDir } from "../helpers/tmp.js";
+
+// #610 R5: FTS integrity check after every chunks_fts write in this file.
+let stopFtsAudit: () => void;
+beforeAll(async () => {
+  stopFtsAudit = await auditFtsIntegrity();
+});
+afterAll(() => stopFtsAudit());
 
 let tmp: string;
 let runtime: Runtime;
@@ -93,6 +101,9 @@ const QUERIES = [
   "how the cache works",
 ];
 
+const rawState = (): Database.Database =>
+  (runtime.state as unknown as { db: Database.Database })["db"];
+
 async function runQueries(searcher = runtime.searcher): Promise<SearchResponse[]> {
   const out: SearchResponse[] = [];
   for (const query of QUERIES) {
@@ -100,16 +111,6 @@ async function runQueries(searcher = runtime.searcher): Promise<SearchResponse[]
     out.push(await searcher.search({ query, limit: 10, path: project.root }));
   }
   return out;
-}
-
-/** Everything but the fused score (see the file comment). */
-function withoutScore(responses: ReadonlyArray<SearchResponse>): unknown[] {
-  return responses.map((r) =>
-    r.results.map((result) => {
-      const { score: _score, ...rest } = result;
-      return rest;
-    }),
-  );
 }
 
 beforeEach(async () => {
@@ -162,6 +163,7 @@ describe("archive → restore round trip on a real runtime (#594 R6)", () => {
     );
     const before = await runQueries();
     const vectorBefore = await runQueries(vectorOnly);
+    const statsBefore = ftsStats(rawState());
     for (const r of [...before, ...vectorBefore]) expect(r.results.length).toBeGreaterThan(0);
 
     await lifecycle.archive(project.id, { reason: "user" });
@@ -180,8 +182,12 @@ describe("archive → restore round trip on a real runtime (#594 R6)", () => {
     const vectorAfter = await runQueries(vectorOnly);
     // Vector mode: ids, order and scores, exactly.
     expect(vectorAfter.map((r) => r.results)).toEqual(vectorBefore.map((r) => r.results));
-    // Hybrid: ids, order, lines, snippets, sources, reasons; not the fused score.
-    expect(withoutScore(after)).toEqual(withoutScore(before));
+    // FTS row count and token totals are exactly what they were (#610 R1).
+    expect(ftsStats(rawState())).toEqual(statsBefore);
+    // Hybrid: everything, the fused score included (#610 R9).
+    expect(runtime.config.retrieval.mode).toBe("hybrid");
+    expect(after.map((r) => r.results)).toEqual(before.map((r) => r.results));
+    expect(after.some((r) => r.results.some((x) => x.sources.includes("lexical")))).toBe(true);
     expect(after.every((r) => r.lifecycle.length === 0)).toBe(true);
   }, 60_000);
 

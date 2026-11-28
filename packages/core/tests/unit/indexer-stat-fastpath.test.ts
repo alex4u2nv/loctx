@@ -11,9 +11,17 @@
 
 import { statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { Reconciler } from "../../src/indexing/reconciler.js";
+import { auditFtsIntegrity } from "../helpers/fts.js";
 import { type IndexerFixture, makeIndexerFixture } from "../helpers/indexer-fixture.js";
+
+// #610 R5: FTS integrity check after every chunks_fts write in this file.
+let stopFtsAudit: () => void;
+beforeAll(async () => {
+  stopFtsAudit = await auditFtsIntegrity();
+});
+afterAll(() => stopFtsAudit());
 
 let f: IndexerFixture;
 let filePath: string;

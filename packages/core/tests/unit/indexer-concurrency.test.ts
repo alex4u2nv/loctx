@@ -16,12 +16,20 @@
 
 import { chmodSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { ProjectIndexer } from "../../src/indexing/indexer.js";
 import { ProjectFrozenError } from "../../src/lifecycle/types.js";
 import type { Project } from "../../src/models.js";
 import type { StateStore, VectorStore } from "../../src/storage/index.js";
+import { auditFtsIntegrity } from "../helpers/fts.js";
 import { type IndexerFixture, makeIndexerFixture } from "../helpers/indexer-fixture.js";
+
+// #610 R5: FTS integrity check after every chunks_fts write in this file.
+let stopFtsAudit: () => void;
+beforeAll(async () => {
+  stopFtsAudit = await auditFtsIntegrity();
+});
+afterAll(() => stopFtsAudit());
 
 let f: IndexerFixture;
 let projectRoot: string;

@@ -18,7 +18,7 @@ import { detectLizard } from "./analyzers/index.js";
 import type { Config } from "./config.js";
 import { readActiveDaemon } from "./daemon-lock.js";
 import { inventoryProjects, WorkspaceDiscovery } from "./discovery.js";
-import { StateStore } from "./storage/state.js";
+import { FtsIntegrityError, StateStore } from "./storage/state.js";
 import { isModelTrusted } from "./trusted-models.js";
 import { checkNofile, isHardLimitBound } from "./ulimit.js";
 import type { WatcherRegistry } from "./watcher/registry.js";
@@ -149,6 +149,17 @@ function checkDaemon({ config }: DoctorContext): DoctorCheck[] {
   ];
 }
 
+/**
+ * Doctor detail for a chunks_fts that answers queries but fails the FTS5
+ * integrity check (#610). The FTS `'rebuild'` command re-derives the
+ * index from chunk_text with no re-embedding; a per-project `loctx
+ * rebuild` cannot help, because its FTS deletes remove only the tokens
+ * they are given and stray tokens would survive it.
+ */
+function ftsIntegrityDetail(message: string, dbPath: string): string {
+  return `chunks_fts integrity check failed: ${message}. Lexical ranking is unreliable until the index is rebuilt. Fix: stop the daemon, then run sqlite3 "${dbPath}" "INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')" (rebuilds the FTS index from stored chunk text, no re-embedding), or run \`loctx reset index --force\` and re-run \`loctx index\`.`;
+}
+
 function checkState(ctx: DoctorContext): DoctorCheck[] {
   const { config, stateDbExisted } = ctx;
   if (!stateDbExisted) {
@@ -200,7 +211,10 @@ function checkState(ctx: DoctorContext): DoctorCheck[] {
       checks.push({
         name: "fts5",
         status: "error",
-        detail: `chunks_fts probe failed: ${(err as Error).message}. Lexical search unavailable; if SQLite lacks FTS5 set retrieval.mode = "vector" to bypass.`,
+        detail:
+          err instanceof FtsIntegrityError
+            ? ftsIntegrityDetail(err.message, state.path)
+            : `chunks_fts probe failed: ${(err as Error).message}. Lexical search unavailable; if SQLite lacks FTS5 set retrieval.mode = "vector" to bypass.`,
       });
     }
   } catch (err) {
