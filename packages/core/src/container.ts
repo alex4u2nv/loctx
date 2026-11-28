@@ -66,12 +66,14 @@ import {
   findModel,
   LOCAL_PROVIDER_ID,
   LocalEmbeddingProvider,
+  resolveEmbeddingThreads,
 } from "./embeddings/index.js";
 import { type FilteringRules, loadFilteringRules, ProjectFilter } from "./filtering.js";
 import { combinedGitignore } from "./gitignore.js";
 import { ProjectIndexer, Reconciler } from "./indexing/index.js";
 import type { FileId, Project, ProjectId } from "./models.js";
 import { applyNetworkSettings } from "./network.js";
+import { BackgroundGate, PowerSource } from "./power.js";
 import { WorkspaceSearcher } from "./retrieval/index.js";
 import {
   createVectorStore,
@@ -121,7 +123,15 @@ export interface Runtime {
    * up-to-date enrichment, reading file content from disk. Embeddings are
    * never recomputed. Returns how many tasks were enqueued.
    */
-  readonly backfillAnalyzers: (targets?: ReadonlyArray<string>) => Promise<{ enqueued: number }>;
+  readonly backfillAnalyzers: (
+    targets?: ReadonlyArray<string>,
+    options?: { readonly background?: boolean },
+  ) => Promise<{ enqueued: number }>;
+  /**
+   * Battery-aware gate for deferrable background work (#590). The daemon's
+   * periodic reconcile and auto-compaction loops ask it before starting.
+   */
+  readonly backgroundGate: BackgroundGate;
   /**
    * Reclaim disk: compact the vector store — merge Lance fragments + prune
    * old version history that's never reclaimed otherwise (#index-size) —
@@ -216,6 +226,8 @@ interface AnalyzerEnqueueParams {
    * runtime's StateStore adapter; consulted at task run time.
    */
   readonly index: QualityIndexReader;
+  /** Startup-backfill work the queue holds while on battery (#590). */
+  readonly background?: boolean;
 }
 
 type AnalyzerTask = ReturnType<typeof analyzerTaskMeta>;
@@ -492,7 +504,7 @@ function enqueueFileAnalyzers(
       onSkipped?.(analyzer.name, params.fileId);
       continue;
     }
-    enrichments.enqueue(task);
+    enrichments.enqueue(params.background === true ? { ...task, background: true } : task);
     enqueued++;
   }
   return enqueued;
@@ -601,6 +613,10 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
   // the index pass (afterFileIndexed) and analyzer completions
   // (onResult), so a project is scored once a pass has fully settled
   // rather than once per file. Failures log; they never block indexing.
+  // One gate per runtime. `config` is the live object in the daemon, so a
+  // hot-reloaded `resources.on_battery` applies on the next check (#590).
+  const backgroundGate = new BackgroundGate(new PowerSource(), () => config.resources.onBattery);
+
   const health = new HealthScheduler(
     async (project) => {
       const r = await scoreProjectHealth({ config, state, vectors }, project);
@@ -618,6 +634,7 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
     {
       onError: (project, err) =>
         console.error(`[health] scoring ${project.name} failed: ${err.message}`),
+      gate: () => backgroundGate.allow("health scoring"),
     },
   );
 
@@ -631,6 +648,7 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
   const enrichments = new EnrichmentQueue({
     concurrency: config.analyzers.concurrency,
     perTaskTimeoutMs: config.analyzers.perTaskTimeoutMs,
+    pauseBackground: () => backgroundGate.deferringNow("startup analyzer backfill"),
     onResult: (r) => {
       const meta = r.task as ReturnType<typeof analyzerTaskMeta>;
       // Record the bus event FIRST: a throwing upsert (disk full,
@@ -747,8 +765,16 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
     searcher,
     enrichments,
     tools,
-    backfillAnalyzers: async (targets?: ReadonlyArray<string>) => {
+    backgroundGate,
+    backfillAnalyzers: async (
+      targets?: ReadonlyArray<string>,
+      options?: { readonly background?: boolean },
+    ) => {
       if (!config.analyzers.backgroundEnabled) return { enqueued: 0 };
+      const background = options?.background === true;
+      // Settle a power probe first so the queue's first drain does not
+      // start background tasks on the pre-probe "unknown" (#590).
+      if (background) await backgroundGate.refresh();
       // Same ANALYZERS rows (and the same isActive policy) the indexing
       // path reads — the two paths can no longer drift (CORE-1).
       const wanted = ANALYZERS.filter(
@@ -780,6 +806,7 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
                 absPath: join(project.root, f.relPath),
                 contentSha: f.contentSha,
                 index: qualityIndex,
+                background,
               },
               new Set([a.name]),
               (name, skippedId) => state.deleteFileEnrichment(skippedId, name),
@@ -1154,5 +1181,8 @@ function createEmbeddings(config: Config, state: StateStore): EmbeddingProvider 
     // Read on every arm: in the daemon `config` is the live object that
     // reloadConfig mutates, so a changed value applies on the next arm.
     idleUnloadMs: () => config.embedding.idleUnloadMinutes * 60_000,
+    // Read at each load, so a hot-reloaded value applies at the next
+    // load (after the next idle unload) (#590).
+    intraOpThreads: () => resolveEmbeddingThreads(config.embedding.threads),
   });
 }

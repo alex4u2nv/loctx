@@ -22,6 +22,7 @@ embedding:
   normalize: true
   # Release the model after this many idle minutes (0 = never unload).
   idle_unload_minutes: 10
+  threads: 0  # 0 = half the cores
 
 watcher:
   debounce_ms: 500
@@ -44,6 +45,13 @@ retrieval:
 # "Index → compact" button anytime). Set to 0 to disable auto-compaction.
 maintenance:
   compact_interval_hours: 24
+
+# Background work on battery. defer (default): periodic reconcile,
+# auto-compaction, health scoring and the startup analyzer backfill wait
+# for mains power. normal: run as on mains. Searches, watcher indexing and
+# anything you trigger yourself always run.
+# resources:
+#   on_battery: defer
 
 # Background code-analysis queue (runs out of band from indexing/search).
 # All analyzers are ON by default. duplicates is pure-JS and works as-is.

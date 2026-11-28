@@ -14,7 +14,10 @@
  *   - depth: tasks currently pending or running
  *   - lastRunAt: ISO timestamp of the most recent completion
  *   - failures: count of tasks that ended in `failed` state since boot
+ *   - deferred: background tasks held while on battery (#590)
  */
+
+import { POWER_RECHECK_MS } from "../power.js";
 
 export type EnrichmentStatus = "pending" | "running" | "complete" | "failed" | "skipped";
 
@@ -36,6 +39,11 @@ export interface EnrichmentTask {
    * the signal — they'll just settle on their own timeline.
    */
   run(signal?: AbortSignal): Promise<unknown>;
+  /**
+   * Background work (the startup backfill, #590): held in the queue while
+   * `pauseBackground()` is true. Foreground tasks overtake it.
+   */
+  readonly background?: boolean;
 }
 
 export interface EnrichmentResult {
@@ -58,6 +66,12 @@ export interface EnrichmentQueueOptions {
    * Errors thrown from the sink are logged and swallowed.
    */
   readonly onResult?: (result: EnrichmentResult) => void;
+  /**
+   * True while background tasks must not start (on battery with
+   * `resources.on_battery: defer`, #590). Re-checked on every drain and
+   * every POWER_RECHECK_MS while only paused tasks wait.
+   */
+  readonly pauseBackground?: () => boolean;
 }
 
 const DEFAULT_CONCURRENCY = 2;
@@ -69,6 +83,8 @@ interface QueueSnapshot {
   readonly lastRunAt: string | null;
   readonly failures: number;
   readonly completed: number;
+  /** Waiting background tasks held because background work is paused. */
+  readonly deferred: number;
 }
 
 /**
@@ -94,6 +110,8 @@ export class EnrichmentQueue {
   private readonly concurrency: number;
   private readonly perTaskTimeoutMs: number;
   private readonly onResult: (result: EnrichmentResult) => void;
+  private readonly pauseBackground: () => boolean;
+  private resumeTimer: NodeJS.Timeout | null = null;
   private readonly waiting: EnrichmentTask[] = [];
   private readonly enqueuedAt = new Map<string, string>();
   private readonly seen = new Map<string, SeenRecord>();
@@ -107,6 +125,7 @@ export class EnrichmentQueue {
     this.concurrency = Math.max(1, options.concurrency ?? DEFAULT_CONCURRENCY);
     this.perTaskTimeoutMs = Math.max(100, options.perTaskTimeoutMs ?? DEFAULT_TIMEOUT_MS);
     this.onResult = options.onResult ?? (() => undefined);
+    this.pauseBackground = options.pauseBackground ?? (() => false);
   }
 
   /**
@@ -143,7 +162,39 @@ export class EnrichmentQueue {
       lastRunAt: this.lastRunAt,
       failures: this.failuresSinceBoot,
       completed: this.completionsSinceBoot,
+      deferred: this.countDeferred(),
     };
+  }
+
+  private countDeferred(): number {
+    const background = this.waiting.filter((t) => t.background === true).length;
+    return background > 0 && this.pauseBackground() ? background : 0;
+  }
+
+  /**
+   * Index of the first waiting task that may start now, or -1. FIFO
+   * within each class; foreground tasks overtake paused background ones.
+   * `pauseBackground` is consulted only when a background task is next
+   * in line, so its deferral log never fires for an all-foreground queue.
+   */
+  private nextRunnable(): number {
+    let paused: boolean | null = null;
+    for (let i = 0; i < this.waiting.length; i++) {
+      if (this.waiting[i]?.background !== true) return i;
+      paused ??= this.pauseBackground();
+      if (!paused) return i;
+    }
+    return -1;
+  }
+
+  /** Re-check paused background tasks later; one unref'd timer at a time. */
+  private armResumeTimer(): void {
+    if (this.resumeTimer !== null) return;
+    this.resumeTimer = setTimeout(() => {
+      this.resumeTimer = null;
+      void this.drain();
+    }, POWER_RECHECK_MS);
+    this.resumeTimer.unref?.();
   }
 
   /** For tests: wait until every queued task has finished. */
@@ -158,7 +209,13 @@ export class EnrichmentQueue {
     this.draining = true;
     try {
       while (this.waiting.length > 0 && this.inflight.size < this.concurrency) {
-        const task = this.waiting.shift();
+        const index = this.nextRunnable();
+        if (index < 0) {
+          // Only paused background tasks remain.
+          this.armResumeTimer();
+          break;
+        }
+        const [task] = this.waiting.splice(index, 1);
         if (task === undefined) break;
         this.inflight.add(task.id);
         const enqueued = this.enqueuedAt.get(task.id) ?? new Date().toISOString();

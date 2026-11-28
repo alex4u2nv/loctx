@@ -9,7 +9,7 @@
  * Requires the workspace to have been built first (`npm run build`).
  */
 
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -151,6 +151,76 @@ describe("loctx start", () => {
 });
 
 // ---- helpers ------------------------------------------------------------
+
+describe("loctx start on battery with on_battery=defer (#590)", () => {
+  let dir: string;
+  let daemon: ChildProcess | undefined;
+  let stderr = "";
+
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), "loctx-e2e-battery-"));
+    const project = join(dir, "demo");
+    mkdirSync(join(project, ".git"), { recursive: true });
+    writeFileSync(join(project, "main.py"), "def hello():\n    return 'hi'\n", "utf-8");
+    mkdirSync(join(dir, "config"), { recursive: true });
+    writeFileSync(
+      join(dir, "config", "config.yaml"),
+      // The HTTP server keeps the process alive; every loop timer is unref'd.
+      `daemon:\n  port: ${34000 + Math.floor(Math.random() * 1000)}\n  hostname: localhost\n` +
+        "reconciliation:\n  run_on_start: true\n  interval_seconds: 1\n",
+      "utf-8",
+    );
+    const env = {
+      ...process.env,
+      LOCTX_EMBEDDING_PROVIDER: "fake",
+      LOCTX_DATA_DIR: join(dir, "data"),
+      LOCTX_CONFIG_DIR: join(dir, "config"),
+      LOCTX_POWER_SOURCE: "battery",
+      TRANSFORMERS_VERBOSITY: "error",
+    };
+    // Reconciliation only runs over active projects.
+    execFileSync(process.execPath, [CLI_PATH, "activate", project], {
+      cwd: dir,
+      env,
+      stdio: "ignore",
+    });
+    daemon = spawn(process.execPath, [CLI_PATH, "start", "--no-watch"], {
+      cwd: dir,
+      env,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    daemon.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+  });
+
+  afterAll(async () => {
+    if (daemon !== undefined && daemon.exitCode === null) {
+      const d = daemon;
+      await new Promise<void>((done) => {
+        d.once("exit", () => done());
+        d.kill("SIGTERM");
+        setTimeout(() => {
+          if (d.exitCode === null) d.kill("SIGKILL");
+        }, 8_000);
+      });
+    }
+    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+  }, 30_000);
+
+  it("runs the startup pass, defers periodic reconcile with one log line", async () => {
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && !/startup complete/.test(stderr)) await sleep(100);
+    // Several 1 s re-checks elapse; still exactly one deferral line.
+    await sleep(3_500);
+    const dump = `--- stderr ---\n${stderr.slice(-4000)}`;
+    expect(stderr, dump).toMatch(/\] startup complete/);
+    expect(stderr.match(/deferring periodic reconcile/g) ?? [], dump).toHaveLength(1);
+    expect(stderr, dump).not.toMatch(/periodic starting/);
+    // The startup backfill's tasks are held in the queue, logged once.
+    expect(stderr.match(/deferring startup analyzer backfill/g) ?? [], dump).toHaveLength(1);
+  }, 15_000);
+});
 
 async function waitForReady(p: number, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;

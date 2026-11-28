@@ -9,7 +9,7 @@
  *   - onResult sink fires for every completed task, success or failure.
  */
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EnrichmentQueue, type EnrichmentTask } from "../../src/analyzers/queue.js";
 
 function task(
@@ -204,5 +204,102 @@ describe("EnrichmentQueue", () => {
     expect(q.enqueue(task("slim", async () => null))).toBe(false);
     expect(q.enqueue(task("slim", async () => null, { contentSha: "sha-new" }))).toBe(true);
     await q.drainAll();
+  });
+});
+
+describe("EnrichmentQueue background pause (#590)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Drain pending microtasks without advancing fake time. */
+  async function flush(): Promise<void> {
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+  }
+
+  it("holds background tasks while paused; foreground tasks still run", async () => {
+    vi.useFakeTimers();
+    const ran: string[] = [];
+    const q = new EnrichmentQueue({ concurrency: 1, pauseBackground: () => true });
+    const run = (id: string) => async () => {
+      ran.push(id);
+    };
+    q.enqueue(task("b1", run("b1"), { background: true }));
+    q.enqueue(task("f1", run("f1")));
+    q.enqueue(task("b2", run("b2"), { background: true }));
+    q.enqueue(task("f2", run("f2")));
+    await vi.advanceTimersByTimeAsync(10);
+    expect(ran).toEqual(["f1", "f2"]);
+    const snap = q.status();
+    expect(snap.depth).toBe(2);
+    expect(snap.deferred).toBe(2);
+  });
+
+  it("the resume timer drains background tasks once the pause lifts", async () => {
+    vi.useFakeTimers();
+    let paused = true;
+    const pauseBackground = vi.fn(() => paused);
+    const ran: string[] = [];
+    const q = new EnrichmentQueue({ concurrency: 2, pauseBackground });
+    for (const id of ["b1", "b2", "b3"]) {
+      q.enqueue(
+        task(
+          id,
+          async () => {
+            ran.push(id);
+          },
+          { background: true },
+        ),
+      );
+    }
+    await flush();
+    expect(ran).toEqual([]);
+    // Re-checks happen on the 2-minute timer, not in a busy loop.
+    const callsWhilePaused = pauseBackground.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(pauseBackground.mock.calls.length).toBe(callsWhilePaused);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(pauseBackground.mock.calls.length).toBeGreaterThan(callsWhilePaused);
+    expect(ran).toEqual([]);
+    paused = false;
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(ran).toEqual(["b1", "b2", "b3"]);
+    expect(q.status().deferred).toBe(0);
+    expect(q.status().depth).toBe(0);
+  });
+
+  it("keeps FIFO order within the foreground and the background class", async () => {
+    let paused = true;
+    const ran: string[] = [];
+    const q = new EnrichmentQueue({ concurrency: 1, pauseBackground: () => paused });
+    const add = (id: string, background: boolean) =>
+      q.enqueue(
+        task(
+          id,
+          async () => {
+            ran.push(id);
+            // Lift the pause once the foreground work is done.
+            if (id === "f3") paused = false;
+          },
+          { background },
+        ),
+      );
+    add("b1", true);
+    add("f1", false);
+    add("b2", true);
+    add("f2", false);
+    add("f3", false);
+    add("b3", true);
+    await q.drainAll();
+    expect(ran).toEqual(["f1", "f2", "f3", "b1", "b2", "b3"]);
+  });
+
+  it("never consults pauseBackground for an all-foreground queue", async () => {
+    const pauseBackground = vi.fn(() => true);
+    const q = new EnrichmentQueue({ pauseBackground });
+    q.enqueue(task("f1", async () => null));
+    await q.drainAll();
+    q.status();
+    expect(pauseBackground).not.toHaveBeenCalled();
   });
 });

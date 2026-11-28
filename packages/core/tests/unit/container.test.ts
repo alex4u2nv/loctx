@@ -218,6 +218,54 @@ describe("backfillAnalyzers uses the same policy as indexing (CORE-1)", () => {
   });
 });
 
+describe("backfillAnalyzers background flag (#590)", () => {
+  it("tags tasks background only when asked; the default call stays foreground", async () => {
+    const projectRoot = join(tmp, "demo");
+    mkdirSync(join(projectRoot, "src"), { recursive: true });
+    mkdirSync(join(projectRoot, ".git"), { recursive: true });
+    writeFileSync(join(projectRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(join(projectRoot, "src", "app.ts"), "export const answer = 42;\n");
+    const config = makeTestConfig(projectRoot, join(tmp, "data"), {
+      analyzers: semgrepOnlyAnalyzers({ ruleDirs: [], registryConfig: "p/default" }),
+    });
+    const runtime = await buildRuntime(config);
+    try {
+      const project = Object.freeze({ id: projectId("demo-1"), name: "demo", root: projectRoot });
+      await runtime.indexer.indexProject(project);
+      runtime.tools.seed(MISSING_SEMGREP, true);
+      const enqueue = vi.spyOn(runtime.enrichments, "enqueue");
+
+      expect((await runtime.backfillAnalyzers(["semgrep"])).enqueued).toBeGreaterThan(0);
+      expect(enqueue.mock.calls.length).toBeGreaterThan(0);
+      expect(enqueue.mock.calls.every(([t]) => t.background !== true)).toBe(true);
+      await runtime.enrichments.drainAll();
+
+      // The failed tasks above are deduped by (sha, version); forget them.
+      for (const [t] of enqueue.mock.calls) runtime.enrichments.invalidate(t.id);
+      enqueue.mockClear();
+      const { enqueued } = await runtime.backfillAnalyzers(undefined, { background: true });
+      expect(enqueued).toBeGreaterThan(0);
+      expect(enqueue.mock.calls.length).toBe(enqueued);
+      expect(enqueue.mock.calls.every(([t]) => t.background === true)).toBe(true);
+      await runtime.enrichments.drainAll();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("the hermetic test config never defers (on_battery=normal)", async () => {
+    const config = makeTestConfig(tmp, join(tmp, "data"));
+    expect(config.resources.onBattery).toBe("normal");
+    const runtime = await buildRuntime(config);
+    try {
+      expect(await runtime.backgroundGate.allow("periodic reconcile")).toBe(true);
+      expect(runtime.backgroundGate.deferringNow()).toBe(false);
+    } finally {
+      await runtime.close();
+    }
+  });
+});
+
 describe("ToolProbeCache (CORE-11)", () => {
   it("instances are isolated — seeding one runtime's cache doesn't leak to another", () => {
     const a = new ToolProbeCache();
@@ -705,6 +753,7 @@ describe("buildRuntime eager load for an unknown off-catalog model (#588 R3)", (
         model: "someone/brand-new-model",
         normalize: true,
         idleUnloadMinutes: 10,
+        threads: 0,
       }),
     });
     // The mocked pipeline() throws, so the eager boot load surfaces it.

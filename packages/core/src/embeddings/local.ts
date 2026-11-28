@@ -40,6 +40,8 @@ export interface FeatureExtractionPipeline {
 export interface PipelineOptions {
   readonly dtype: string;
   readonly progress_callback: (event: ProgressEvent) => void;
+  /** Forwarded by transformers.js into `InferenceSession.create` (#590). */
+  readonly session_options?: { readonly intraOpNumThreads?: number };
 }
 
 export interface ProgressEvent {
@@ -107,6 +109,12 @@ export interface LocalProviderOptions {
    * applies. 0 = never. Default `() => 0`.
    */
   readonly idleUnloadMs?: () => number;
+  /**
+   * Intra-op thread count, read at each pipeline load so a hot-reloaded
+   * value applies at the next load (#590). 0 or absent = ONNX Runtime's
+   * own default (all cores).
+   */
+  readonly intraOpThreads?: () => number;
   /** Test seam: replaces the dynamic import + `pipeline()` call. */
   readonly loadPipeline?: (
     model: string,
@@ -141,6 +149,7 @@ export class LocalEmbeddingProvider implements EmbeddingProvider {
   private readonly knownDimension: number | null;
   private readonly preIdentity: EmbeddingIdentity | null;
   private readonly idleUnloadMs: () => number;
+  private readonly intraOpThreads: () => number;
   private readonly loadPipelineImpl: NonNullable<LocalProviderOptions["loadPipeline"]>;
 
   private pipelineP: Promise<FeatureExtractionPipeline> | null = null;
@@ -174,6 +183,7 @@ export class LocalEmbeddingProvider implements EmbeddingProvider {
     this.knownDimension = info?.dimension ?? options.knownDimension ?? null;
     this.preIdentity = this.knownDimension === null ? null : this.identityFor(this.knownDimension);
     this.idleUnloadMs = options.idleUnloadMs ?? (() => 0);
+    this.intraOpThreads = options.intraOpThreads ?? (() => 0);
     this.loadPipelineImpl = options.loadPipeline ?? importPipeline;
   }
 
@@ -289,12 +299,16 @@ export class LocalEmbeddingProvider implements EmbeddingProvider {
       // Never hold two sessions because of a slow release (R10).
       if (this.unloading !== null) await this.unloading;
       this.assertLoadable();
+      const threads = this.intraOpThreads();
       const pipe = await this.loadPipelineImpl(this.modelName, {
         // Explicit dtype suppresses HF's "default dtype (fp32) for cpu"
         // notice and makes the choice visible. Registry entries may pin a
         // quantized variant (q8) where fp32 would be a 600MB+ download.
         dtype: this.dtype,
         progress_callback: this.onProgress,
+        // Cap ONNX's intra-op pool so an index pass leaves cores for the
+        // editor and the build (#590).
+        ...(threads > 0 ? { session_options: { intraOpNumThreads: threads } } : {}),
       });
       if (!this.dimensionVerified) await this.verifyDimension(pipe);
       return pipe;

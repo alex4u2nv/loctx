@@ -7,6 +7,7 @@ import {
   findModel,
   LocalEmbeddingProvider,
   type PipelineOptions,
+  resolveEmbeddingThreads,
 } from "../../src/embeddings/index.js";
 import { collectionSuffix, identityToString } from "../../src/models.js";
 import { NetworkBlockedError, setAllowedOutboundReasons } from "../../src/network.js";
@@ -479,5 +480,42 @@ describe("LocalEmbeddingProvider load, probe, and idle unload (#588)", () => {
     const p = provider(harness);
     await expect(p.embedQuery("x")).rejects.toBeInstanceOf(NetworkBlockedError);
     expect(harness.load).not.toHaveBeenCalled();
+  });
+});
+
+describe("ONNX intra-op thread cap (#590)", () => {
+  const MODEL = "Xenova/all-MiniLM-L6-v2";
+
+  it("passes intraOpThreads to the pipeline as session_options.intraOpNumThreads", async () => {
+    const harness = fakePipelineFactory({ dimension: 384 });
+    const p = new LocalEmbeddingProvider({
+      modelName: MODEL,
+      loadPipeline: harness.load,
+      intraOpThreads: () => 3,
+      onProgress: () => undefined,
+    });
+    await p.embedQuery("x");
+    expect(harness.load.mock.calls[0]?.[1].session_options).toEqual({ intraOpNumThreads: 3 });
+  });
+
+  it("omits session_options when the getter returns 0 or is absent", async () => {
+    for (const intraOpThreads of [() => 0, undefined]) {
+      const harness = fakePipelineFactory({ dimension: 384 });
+      const p = new LocalEmbeddingProvider({
+        modelName: MODEL,
+        loadPipeline: harness.load,
+        ...(intraOpThreads !== undefined ? { intraOpThreads } : {}),
+        onProgress: () => undefined,
+      });
+      await p.embedQuery("x");
+      expect(harness.load.mock.calls[0]?.[1]).not.toHaveProperty("session_options");
+    }
+  });
+
+  it("resolveEmbeddingThreads: 0 = half the cores, at least 1; a positive value wins", () => {
+    expect(resolveEmbeddingThreads(0, 1)).toBe(1);
+    expect(resolveEmbeddingThreads(0, 14)).toBe(7);
+    expect(resolveEmbeddingThreads(5, 14)).toBe(5);
+    expect(resolveEmbeddingThreads(0)).toBeGreaterThanOrEqual(1);
   });
 });

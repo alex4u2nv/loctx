@@ -33,6 +33,7 @@ export function makeTestConfig(
       model: "hash",
       normalize: true,
       idleUnloadMinutes: 0,
+      threads: 0,
       providerOverride: "fake",
     }),
     watcher: Object.freeze({ debounceMs: 0 }),
@@ -79,6 +80,8 @@ export function makeTestConfig(
       }),
     }),
     network: Object.freeze({ caCert: null, strictSsl: true, proxy: null }),
+    // Hermetic: never probe the machine's power source.
+    resources: Object.freeze({ onBattery: "normal" }),
     source: null,
     sources: Object.freeze({}),
     ...overrides,

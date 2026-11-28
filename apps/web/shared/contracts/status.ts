@@ -69,6 +69,8 @@ export interface StatusPayload {
     readonly running: number;
     readonly completed: number;
     readonly failures: number;
+    /** Background (startup backfill) tasks held while on battery (#590). */
+    readonly deferred: number;
     readonly lastRunAt: string | null;
   };
   /**

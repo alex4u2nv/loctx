@@ -36,6 +36,7 @@ import {
   pathOrigin,
   type StoragePaths,
 } from "./paths.js";
+import type { OnBatteryMode } from "./power.js";
 
 const DEFAULT_DEBOUNCE_MS = 500;
 const DEFAULT_DAEMON_PORT = 3022;
@@ -62,6 +63,11 @@ export interface EmbeddingConfig {
    * unload. Read on every idle-timer arm, so a hot reload applies.
    */
   readonly idleUnloadMinutes: number;
+  /**
+   * ONNX intra-op thread count (#590). 0 = auto: half the available
+   * cores, at least 1. Read at each model load.
+   */
+  readonly threads: number;
   /**
    * Run-time override sourced from `LOCTX_EMBEDDING_PROVIDER`. When set to
    * `"fake"` the container substitutes the deterministic fake provider; any
@@ -327,6 +333,16 @@ export interface NetworkConfig {
   readonly proxy: string | null;
 }
 
+/** Background-work policy tied to the machine's resources (#590). */
+export interface ResourcesConfig {
+  /**
+   * `defer`: on battery, periodic reconcile, auto-compaction, health
+   * scoring and startup analyzer backfill wait for mains. `normal`: run
+   * as on mains, without probing the power source.
+   */
+  readonly onBattery: OnBatteryMode;
+}
+
 /** Where each leaf came from. Keyed by dot-path (e.g. "embedding.model"). */
 export type ConfigSources = Readonly<Record<string, ConfigSource>>;
 
@@ -343,6 +359,7 @@ export interface Config {
   readonly analyzers: AnalyzerConfig;
   readonly mcp: McpConfig;
   readonly network: NetworkConfig;
+  readonly resources: ResourcesConfig;
   /** Path of the global YAML if loaded; null when only defaults applied. */
   readonly source: string | null;
   readonly sources: ConfigSources;
@@ -353,6 +370,7 @@ const DEFAULT_EMBEDDING: EmbeddingConfig = Object.freeze({
   model: "Xenova/all-MiniLM-L6-v2",
   normalize: true,
   idleUnloadMinutes: 10,
+  threads: 0,
 });
 
 const DEFAULT_WATCHER: WatcherConfig = Object.freeze({
@@ -390,6 +408,12 @@ const DEFAULT_MCP: McpConfig = Object.freeze({
   logMaxRows: DEFAULT_MCP_LOG_MAX_ROWS,
   adminEnabled: false,
 });
+
+export const DEFAULT_RESOURCES: ResourcesConfig = Object.freeze({
+  onBattery: "defer",
+});
+
+const VALID_ON_BATTERY_MODES: ReadonlySet<OnBatteryMode> = new Set(["defer", "normal"]);
 
 const DEFAULT_NETWORK: NetworkConfig = Object.freeze({
   caCert: null,
@@ -520,6 +544,7 @@ export function loadConfig(options?: string | LoadConfigOptions): Config {
     analyzers: merged.analyzers,
     mcp: merged.mcp,
     network: merged.network,
+    resources: merged.resources,
     source: globalRaw === null ? null : globalPath,
     sources: Object.freeze(sources),
   });
@@ -579,6 +604,7 @@ interface MergedFields {
   readonly analyzers: AnalyzerConfig;
   readonly mcp: McpConfig;
   readonly network: NetworkConfig;
+  readonly resources: ResourcesConfig;
 }
 
 function mergeFields(
@@ -599,6 +625,7 @@ function mergeFields(
     analyzers: mergeAnalyzers(global, sources),
     mcp: mergeMcp(global, sources),
     network: mergeNetwork(global, sources),
+    resources: mergeResources(global, sources),
   };
 }
 
@@ -629,6 +656,20 @@ function mergeNetwork(
   });
 }
 
+function mergeResources(
+  global: Record<string, unknown> | null,
+  sources: Record<string, ConfigSource>,
+): ResourcesConfig {
+  const pick = makePicker(sectionRecord(global, "resources", "<global>"), sources);
+  const onBattery = pick("resources.onBattery", "on_battery", STR, DEFAULT_RESOURCES.onBattery);
+  if (!VALID_ON_BATTERY_MODES.has(onBattery as OnBatteryMode)) {
+    throw new ConfigError(
+      `resources.on_battery must be one of ${[...VALID_ON_BATTERY_MODES].join(", ")} (got '${onBattery}')`,
+    );
+  }
+  return Object.freeze({ onBattery: onBattery as OnBatteryMode });
+}
+
 function mergeEmbedding(
   global: Record<string, unknown> | null,
   env: LoctxEnv,
@@ -648,6 +689,10 @@ function mergeEmbedding(
         INT_NON_NEG,
         DEFAULT_EMBEDDING.idleUnloadMinutes,
       ),
+    ),
+    threads: Math.min(
+      256,
+      pick("embedding.threads", "threads", INT_NON_NEG, DEFAULT_EMBEDDING.threads),
     ),
   };
   if (env.embeddingProvider !== undefined) {

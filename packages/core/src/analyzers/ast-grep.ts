@@ -34,7 +34,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { execFileAsync as exec } from "../proc.js";
+import { execFileBackground } from "../proc.js";
 import {
   capFindings,
   detectCommand,
@@ -116,7 +116,7 @@ export async function runAstGrep(
   // `signal` flows from the queue's per-task abort; aborting kills the
   // ast-grep subprocess so a timeout reliably reclaims resources
   // (#197).
-  const { stdout } = await exec(opts.command, args, {
+  const { stdout } = await execFileBackground(opts.command, args, {
     timeout: opts.timeoutMs ?? 30_000,
     maxBuffer: 16 * 1024 * 1024,
     ...(signal !== undefined ? { signal } : {}),

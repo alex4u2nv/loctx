@@ -6,6 +6,23 @@
 
 ### Changed
 
+- The daemon bounds its CPU and waits for mains power for background
+  upkeep (#590). The local model's ONNX session now uses
+  `embedding.threads` intra-op threads (new key, default 0 = half the
+  cores, at least 1, up to 256; applies at the next model load), so an
+  index pass no longer takes every core. Set it to the core count for
+  the old throughput. `lizard`, `semgrep` and `ast-grep` run at
+  below-normal priority. New key `resources.on_battery` (`defer` by
+  default, or `normal`): on battery, periodic reconcile,
+  auto-compaction, debounced health scoring and the startup analyzer
+  backfill wait for mains and re-check every 2 minutes, with one log
+  line when each kind defers and one when it resumes. The startup
+  reconcile, watcher indexing, analyzer work from indexing, queries and
+  anything user-triggered always run. The power source comes from
+  `pmset -g batt` on macOS and `/sys/class/power_supply` on Linux;
+  other platforms, and any probe failure, count as mains.
+  `LOCTX_POWER_SOURCE=battery|mains` overrides the probe. `normal`
+  never probes. `/api/status` adds `analyzers.deferred`.
 - Runtimes boot without loading the embedding model, and release it
   when idle (#588). The dimension comes from the model registry, or
   from the `collections` row of an off-catalog model that has indexed

@@ -170,6 +170,33 @@ describe("loadConfig precedence chain", () => {
     expect(config.sources["embedding.idleUnloadMinutes"]).toBe("global");
   });
 
+  it("embedding.threads defaults to 0, parses, and caps at 256 (#590)", () => {
+    const defaults = loadConfig({ configPath });
+    expect(defaults.embedding.threads).toBe(0);
+    expect(defaults.sources["embedding.threads"]).toBe("default");
+    writeFileSync(configPath, "embedding:\n  threads: 4\n", "utf-8");
+    const config = loadConfig({ configPath });
+    expect(config.embedding.threads).toBe(4);
+    expect(config.sources["embedding.threads"]).toBe("global");
+    writeFileSync(configPath, "embedding:\n  threads: 9999\n", "utf-8");
+    expect(loadConfig({ configPath }).embedding.threads).toBe(256);
+  });
+
+  it("resources.on_battery defaults to defer, parses normal, and rejects other values (#590)", () => {
+    const defaults = loadConfig({ configPath });
+    expect(defaults.resources.onBattery).toBe("defer");
+    expect(defaults.sources["resources.onBattery"]).toBe("default");
+    writeFileSync(configPath, "resources:\n  on_battery: normal\n", "utf-8");
+    const config = loadConfig({ configPath });
+    expect(config.resources.onBattery).toBe("normal");
+    expect(config.sources["resources.onBattery"]).toBe("global");
+    writeFileSync(configPath, "resources:\n  on_battery: sometimes\n", "utf-8");
+    expect(() => loadConfig({ configPath })).toThrow(ConfigError);
+    expect(() => loadConfig({ configPath })).toThrow(
+      /resources\.on_battery must be one of defer, normal/,
+    );
+  });
+
   it("MCP admin tool is off by default and opt-in via mcp.admin_enabled", () => {
     expect(loadConfig({ configPath }).mcp.adminEnabled).toBe(false);
     writeFileSync(configPath, "mcp:\n  admin_enabled: true\n", "utf-8");
