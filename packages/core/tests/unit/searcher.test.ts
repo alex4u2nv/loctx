@@ -903,3 +903,40 @@ describe("WorkspaceSearcher snippets from chunk_text (#587)", () => {
     expect(calls[0]?.length).toBeLessThanOrEqual(5);
   });
 });
+
+describe("WorkspaceSearcher activity (#592)", () => {
+  const proj = fakeProject("p1", "demo", "/tmp/demo-activity");
+
+  function searcherWith(touched: Array<[string, string]>): WorkspaceSearcher {
+    return new WorkspaceSearcher(
+      fakeVectors([]),
+      fakeEmbeddings(),
+      fakeDiscovery([proj]),
+      fakeState([], undefined, [proj]),
+      undefined,
+      { touch: (id, source) => touched.push([id, source]) },
+    );
+  }
+
+  it("a search with a path inside an indexed project touches it with source search", async () => {
+    const touched: Array<[string, string]> = [];
+    const searcher = searcherWith(touched);
+    const project = await searcher.search({ query: "foo", path: proj.root });
+    expect(project.resolvedScope.mode).toBe("project");
+    const subtree = await searcher.search({ query: "foo", path: `${proj.root}/src` });
+    expect(subtree.resolvedScope.mode).toBe("subtree");
+    expect(touched).toEqual([
+      ["p1", "search"],
+      ["p1", "search"],
+    ]);
+  });
+
+  it("a search with no path, or a path outside every project, touches nothing", async () => {
+    const touched: Array<[string, string]> = [];
+    const searcher = searcherWith(touched);
+    await searcher.search({ query: "foo" });
+    const outside = await searcher.search({ query: "foo", path: "/tmp/elsewhere-activity" });
+    expect(outside.resolvedScope.mode).toBe("all");
+    expect(touched).toEqual([]);
+  });
+});

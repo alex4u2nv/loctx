@@ -5,6 +5,7 @@
 import { mkdirSync, statfsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import Database from "better-sqlite3";
+import type { LifecycleState } from "../lifecycle/types.js";
 import {
   type AnalyzerMetadata,
   analyzerMetadataFromJson,
@@ -36,6 +37,8 @@ import {
   type McpRequestRow,
   mcpRequestEntryFromRow,
   type ProjectHealthDbRow,
+  type ProjectRecordRow,
+  projectRecordFromRow,
   rowToProjectHealth,
   type SymbolRefRow,
   symbolRefHitFromRow,
@@ -55,10 +58,11 @@ import type {
   McpRequestLogInput,
   ProjectFileStats,
   ProjectHealthSnapshot,
+  ProjectRecord,
   SymbolRefHit,
 } from "./state-types.js";
 
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 /** Snapshots kept per project by recordProjectHealth (#health). */
 export const HEALTH_HISTORY_KEEP = 100;
@@ -174,6 +178,20 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
     section: "schema_v13",
     isApplied: (p) => p.tableExists("chunk_text") && !p.columnExists("chunks_fts", "chunk_id"),
     checkDiskHeadroom: true,
+  },
+  // Project lifecycle columns (#592). Plain ALTERs plus one UPDATE that
+  // stamps existing rows with the migration time.
+  {
+    version: 14,
+    section: "schema_v14",
+    addsColumns: [
+      { table: "projects", column: "lifecycle" },
+      { table: "projects", column: "lifecycle_changed_at" },
+      { table: "projects", column: "lifecycle_pinned" },
+      { table: "projects", column: "last_activity_at" },
+      { table: "projects", column: "lifecycle_op" },
+      { table: "projects", column: "archive_bytes" },
+    ],
   },
 ];
 
@@ -462,30 +480,34 @@ export class StateStore {
    * `active` distinguishes user-activated projects from inactive ones
    * (discovered but never opted in). Pre-v6 rows migrate to active=1;
    * new rows default to active=0 until `setProjectActive(id, true)`.
+   * The lifecycle fields (#592) are unrelated to `active`.
    */
-  listProjects(): Array<
-    Project & {
-      readonly lastIndexedAt: string | null;
-      readonly lastReconciledAt: string | null;
-      readonly active: boolean;
-    }
-  > {
-    type Row = {
-      id: string;
-      name: string;
-      root: string;
-      last_indexed_at: string | null;
-      last_reconciled_at: string | null;
-      active: number;
-    };
-    return this.readAll<Row>("list_projects").map((r) => ({
-      id: toProjectId(r.id),
-      name: r.name,
-      root: r.root,
-      lastIndexedAt: r.last_indexed_at,
-      lastReconciledAt: r.last_reconciled_at,
-      active: r.active !== 0,
-    }));
+  listProjects(): ProjectRecord[] {
+    return this.readAll<ProjectRecordRow>("list_projects").map(projectRecordFromRow);
+  }
+
+  getProjectRecord(id: ProjectId): ProjectRecord | null {
+    const row = this.readOne<ProjectRecordRow>("get_project_record", [id]);
+    return row === undefined ? null : projectRecordFromRow(row);
+  }
+
+  /**
+   * Record use of a project (#592). Only moves `last_activity_at`
+   * forward: an older `at` (a lagging second process) is ignored.
+   * Returns whether a row changed; false for an unknown id too.
+   * Callers go through `ProjectActivity`, which throttles this.
+   */
+  touchProject(id: ProjectId, at: Date): boolean {
+    return this.write("touch_project", [{ at: at.toISOString(), id }]).changes > 0;
+  }
+
+  /** Set the lifecycle state and stamp when it changed (#593 onward). */
+  setProjectLifecycle(id: ProjectId, lifecycle: LifecycleState, at: Date): boolean {
+    return this.write("set_project_lifecycle", [lifecycle, at.toISOString(), id]).changes > 0;
+  }
+
+  setProjectPinned(id: ProjectId, pinned: boolean): boolean {
+    return this.write("set_project_lifecycle_pinned", [pinned ? 1 : 0, id]).changes > 0;
   }
 
   markProjectIndexed(id: ProjectId, at: Date = new Date()): void {

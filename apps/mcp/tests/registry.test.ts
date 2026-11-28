@@ -6,6 +6,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ADMIN_TOOL_DEFINITION,
+  dispatchToolCall,
   TOOL_DEFINITIONS,
   ToolError,
   tools,
@@ -117,6 +118,7 @@ function stubRuntime(overrides: Partial<Runtime> = {}): Runtime {
     },
     embeddings: {},
     vectors: {},
+    activity: { touch: () => undefined, onTouch: () => () => undefined },
     close: () => undefined,
   };
 
@@ -1065,5 +1067,109 @@ describe("withProcessFaults (#589)", () => {
     expect(withProcessFaults("workspace_status", garbled, faults)).toBe(garbled);
     const scalar = ok("42");
     expect(withProcessFaults("workspace_status", scalar, faults)).toBe(scalar);
+  });
+});
+
+// ---- project activity (#592) ----------------------------------------
+
+describe("tool calls record project activity (#592)", () => {
+  function tracked(overrides: Partial<Runtime> = {}): {
+    runtime: Runtime;
+    touches: Array<[string, string]>;
+  } {
+    const touches: Array<[string, string]> = [];
+    const runtime = stubRuntime({
+      activity: {
+        touch: (id: string, source: string) => {
+          touches.push([id, source]);
+        },
+        onTouch: () => () => undefined,
+      } as unknown as Runtime["activity"],
+      ...overrides,
+    });
+    return { runtime, touches };
+  }
+
+  it("find_literal with a path touches the project; without a path it does not", async () => {
+    const scoped = tracked();
+    await tools.findLiteral(scoped.runtime, { pattern: "TODO", path: "/ws/alpha/src" });
+    expect(scoped.touches).toEqual([["proj-a", "tool"]]);
+
+    const unscoped = tracked();
+    await tools.findLiteral(unscoped.runtime, { pattern: "TODO" });
+    expect(unscoped.touches).toEqual([]);
+  });
+
+  it("find_literal with a path outside every project touches nothing", async () => {
+    const { runtime, touches } = tracked();
+    await expect(
+      tools.findLiteral(runtime, { pattern: "TODO", path: "/ws/gamma/x" }),
+    ).rejects.toBeInstanceOf(ToolError);
+    expect(touches).toEqual([]);
+  });
+
+  it("find_duplicates with a path touches the project; without a path it does not", async () => {
+    const scoped = tracked();
+    await tools.findDuplicates(scoped.runtime, { path: "/ws/beta" });
+    expect(scoped.touches).toEqual([["proj-b", "tool"]]);
+
+    const unscoped = tracked();
+    await tools.findDuplicates(unscoped.runtime, {});
+    expect(unscoped.touches).toEqual([]);
+  });
+
+  it("quality_report with a path touches the project; without a path it does not", async () => {
+    // The stub cannot run the report itself; the touch lands right after
+    // the scope resolves, so only the touch is asserted here.
+    const scoped = tracked();
+    await tools.qualityReport(scoped.runtime, { path: "/ws/alpha" }).catch(() => undefined);
+    expect(scoped.touches).toEqual([["proj-a", "tool"]]);
+
+    const unscoped = tracked();
+    await tools.qualityReport(unscoped.runtime, {}).catch(() => undefined);
+    expect(unscoped.touches).toEqual([]);
+  });
+
+  it("find_usages with a path touches the project; without a path it does not", async () => {
+    const scoped = tracked();
+    await tools.findUsages(scoped.runtime, { symbol: "hello", path: "/ws/alpha/src" });
+    expect(scoped.touches).toEqual([["proj-a", "tool"]]);
+
+    const unscoped = tracked();
+    await tools.findUsages(unscoped.runtime, { symbol: "hello" });
+    expect(unscoped.touches).toEqual([]);
+  });
+
+  it("refresh_workspace with a path touches that project; a workspace-wide refresh does not", async () => {
+    const scoped = tracked();
+    await tools.refresh(scoped.runtime, { path: "/ws/alpha/src/x.ts" });
+    expect(scoped.touches).toEqual([["proj-a", "tool"]]);
+
+    const unscoped = tracked();
+    await tools.refresh(unscoped.runtime, {});
+    expect(unscoped.touches).toEqual([]);
+  });
+
+  it("workspace_status does not touch", async () => {
+    const { runtime, touches } = tracked();
+    await tools.status(runtime, { include_indexed_counts: true });
+    expect(touches).toEqual([]);
+  });
+
+  it("dispatchToolCall records a scoped call exactly once", async () => {
+    const { runtime, touches } = tracked({
+      config: {
+        ...(stubRuntime().config as Runtime["config"]),
+        mcp: { logMaxRows: 0 },
+      } as unknown as Runtime["config"],
+    });
+    const result = await dispatchToolCall(
+      runtime,
+      "find_literal",
+      { pattern: "TODO", path: "/ws/alpha/src" },
+      {},
+    );
+    expect(result.isError).toBeUndefined();
+    expect(touches).toEqual([["proj-a", "tool"]]);
   });
 });

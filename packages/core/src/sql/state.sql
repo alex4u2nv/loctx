@@ -312,6 +312,26 @@ CREATE VIRTUAL TABLE chunks_fts USING fts5(
 INSERT INTO chunks_fts (rowid, document, symbols)
 SELECT t.id, t.document, COALESCE(c.symbols, '') FROM chunk_text t JOIN chunks c ON c.chunk_id = t.chunk_id;
 
+-- :name schema_v14
+-- Project lifecycle (#581, #592). `active` stays the user's opt-in; these
+-- columns record what the lifecycle system did with an opted-in project.
+-- Existing rows start their idle clock at the upgrade time, never at
+-- last_indexed_at (every reconcile rewrites it) or usage_stats.updated_at
+-- (only projects that returned hits have one). New rows keep
+-- last_activity_at NULL until their first touch.
+ALTER TABLE projects ADD COLUMN lifecycle TEXT NOT NULL DEFAULT 'awake'
+    CHECK (lifecycle IN ('awake', 'sleeping', 'archived'));
+ALTER TABLE projects ADD COLUMN lifecycle_changed_at TEXT;
+ALTER TABLE projects ADD COLUMN lifecycle_pinned INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN last_activity_at TEXT;
+ALTER TABLE projects ADD COLUMN lifecycle_op TEXT
+    CHECK (lifecycle_op IS NULL OR lifecycle_op IN ('archiving', 'restoring'));
+ALTER TABLE projects ADD COLUMN archive_bytes INTEGER;
+UPDATE projects
+   SET last_activity_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+       lifecycle_changed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+ WHERE last_activity_at IS NULL;
+
 -- :name pragma_enable_foreign_keys
 PRAGMA foreign_keys = ON;
 
@@ -343,7 +363,30 @@ ON CONFLICT(id) DO UPDATE SET
 SELECT id, name, root FROM projects WHERE id = ?;
 
 -- :name list_projects
-SELECT id, name, root, last_indexed_at, last_reconciled_at, active FROM projects ORDER BY root;
+SELECT id, name, root, last_indexed_at, last_reconciled_at, active,
+       lifecycle, lifecycle_changed_at, lifecycle_pinned, last_activity_at,
+       lifecycle_op, archive_bytes, rebuild_pending_at
+FROM projects ORDER BY root;
+
+-- :name get_project_record
+SELECT id, name, root, last_indexed_at, last_reconciled_at, active,
+       lifecycle, lifecycle_changed_at, lifecycle_pinned, last_activity_at,
+       lifecycle_op, archive_bytes, rebuild_pending_at
+FROM projects WHERE id = ?;
+
+-- :name touch_project
+-- Monotonic: an older timestamp from a lagging process never rewinds it.
+-- ISO-8601 UTC strings of one fixed width compare correctly as text.
+-- Named parameters: better-sqlite3 binds `?1`/`?2` only from an object,
+-- so the reused timestamp is spelled `@at` (bound as { at, id }).
+UPDATE projects SET last_activity_at = @at
+ WHERE id = @id AND (last_activity_at IS NULL OR last_activity_at < @at);
+
+-- :name set_project_lifecycle
+UPDATE projects SET lifecycle = ?, lifecycle_changed_at = ? WHERE id = ?;
+
+-- :name set_project_lifecycle_pinned
+UPDATE projects SET lifecycle_pinned = ? WHERE id = ?;
 
 -- :name set_project_active
 UPDATE projects SET active = ? WHERE id = ?;

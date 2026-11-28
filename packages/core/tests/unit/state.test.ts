@@ -1893,3 +1893,181 @@ describe("StateStore.findCollectionIdentity (#588)", () => {
     store.close();
   });
 });
+
+describe("StateStore project lifecycle columns (#592)", () => {
+  const LIFECYCLE_COLUMNS = [
+    "lifecycle",
+    "lifecycle_changed_at",
+    "lifecycle_pinned",
+    "last_activity_at",
+    "lifecycle_op",
+    "archive_bytes",
+  ] as const;
+
+  function projectColumns(store: StateStore): string[] {
+    return rawDb(store)
+      .prepare("PRAGMA table_info(projects)")
+      .all()
+      .map((r) => String(r["name"]));
+  }
+
+  /** Close the store and walk the DB back to a pre-v14 shape at `version`. */
+  async function walkBack(dbPath: string, version: number, dropColumns: boolean): Promise<void> {
+    const Database = (await import("better-sqlite3")).default;
+    const raw = new Database(dbPath);
+    if (dropColumns) {
+      for (const column of LIFECYCLE_COLUMNS)
+        raw.exec(`ALTER TABLE projects DROP COLUMN ${column}`);
+    }
+    raw.exec(`PRAGMA user_version = ${version}`);
+    raw.close();
+  }
+
+  it("a fresh DB is at v14 and a new row starts awake, unpinned, never used", () => {
+    expect(SCHEMA_VERSION).toBe(14);
+    const store = new StateStore(join(tmp, "state.db"));
+    expect(rawDb(store).prepare("PRAGMA user_version").get()?.["user_version"]).toBe(14);
+    expect(projectColumns(store)).toEqual(expect.arrayContaining([...LIFECYCLE_COLUMNS]));
+
+    const p = makeProject();
+    store.upsertProject(p);
+    store.upsertProjectWithActive({ id: projectId("proj02"), name: "b", root: "/b" }, true);
+    for (const row of store.listProjects()) {
+      expect(row).toMatchObject({
+        lifecycle: "awake",
+        pinned: false,
+        lastActivityAt: null,
+        lifecycleChangedAt: null,
+        lifecycleOp: null,
+        archiveBytes: null,
+      });
+    }
+    store.close();
+  });
+
+  it("listProjects keeps the pre-v14 fields first, in order, then the lifecycle fields", () => {
+    const store = new StateStore(join(tmp, "state.db"));
+    store.upsertProjectWithActive(makeProject(), true);
+    const [row] = store.listProjects();
+    expect(Object.keys(row ?? {})).toEqual([
+      "id",
+      "name",
+      "root",
+      "lastIndexedAt",
+      "lastReconciledAt",
+      "active",
+      "lifecycle",
+      "lifecycleChangedAt",
+      "pinned",
+      "lastActivityAt",
+      "lifecycleOp",
+      "archiveBytes",
+      "rebuildPendingAt",
+    ]);
+    expect(store.getProjectRecord(makeProject().id)).toEqual(row);
+    expect(store.getProjectRecord(projectId("nope"))).toBeNull();
+    store.close();
+  });
+
+  it("a v11-shaped DB migrates; existing rows get the migration time, not last_indexed_at", async () => {
+    const dbPath = join(tmp, "state.db");
+    {
+      const store = new StateStore(dbPath);
+      store.upsertProjectWithActive(makeProject(), true);
+      store.upsertProjectWithActive({ id: projectId("proj02"), name: "b", root: "/b" }, true);
+      store.markProjectIndexed(makeProject().id, new Date("2020-01-01T00:00:00.000Z"));
+      store.close();
+    }
+    await walkBack(dbPath, 11, true);
+
+    const before = new Date().toISOString();
+    const store = new StateStore(dbPath);
+    const after = new Date().toISOString();
+    expect(rawDb(store).prepare("PRAGMA user_version").get()?.["user_version"]).toBe(14);
+    const rows = store.listProjects();
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.lifecycle).toBe("awake");
+      expect(row.pinned).toBe(false);
+      expect(row.lastActivityAt).not.toBeNull();
+      expect(row.lastActivityAt).toBe(row.lifecycleChangedAt);
+      // ISO strings compare chronologically; the stamp is the migration
+      // time, not the 2020 last_indexed_at.
+      expect((row.lastActivityAt ?? "") >= before.slice(0, 19)).toBe(true);
+      expect((row.lastActivityAt ?? "") <= after).toBe(true);
+    }
+    store.close();
+  });
+
+  it("re-running v14 with all six columns present is a no-op (#196)", async () => {
+    const dbPath = join(tmp, "state.db");
+    {
+      const store = new StateStore(dbPath);
+      store.upsertProjectWithActive(makeProject(), true);
+      store.touchProject(makeProject().id, new Date("2026-03-01T00:00:00.000Z"));
+      store.setProjectPinned(makeProject().id, true);
+      store.close();
+    }
+    await walkBack(dbPath, 13, false);
+    const store = new StateStore(dbPath);
+    expect(rawDb(store).prepare("PRAGMA user_version").get()?.["user_version"]).toBe(14);
+    // The section was skipped: the touch and the pin survived.
+    expect(store.getProjectRecord(makeProject().id)).toMatchObject({
+      lastActivityAt: "2026-03-01T00:00:00.000Z",
+      pinned: true,
+    });
+    store.close();
+  });
+
+  it("touchProject only moves forward and reports whether a row changed", () => {
+    const store = new StateStore(join(tmp, "state.db"));
+    const p = makeProject();
+    store.upsertProject(p);
+    const t1 = new Date("2026-05-01T10:00:00.000Z");
+    const t0 = new Date("2026-05-01T09:00:00.000Z");
+    const t2 = new Date("2026-05-01T11:00:00.000Z");
+
+    expect(store.touchProject(p.id, t1)).toBe(true);
+    expect(store.getProjectRecord(p.id)?.lastActivityAt).toBe(t1.toISOString());
+    expect(store.touchProject(p.id, t0)).toBe(false);
+    expect(store.touchProject(p.id, t1)).toBe(false);
+    expect(store.getProjectRecord(p.id)?.lastActivityAt).toBe(t1.toISOString());
+    expect(store.touchProject(p.id, t2)).toBe(true);
+    expect(store.getProjectRecord(p.id)?.lastActivityAt).toBe(t2.toISOString());
+    expect(store.touchProject(projectId("unknown"), t2)).toBe(false);
+    store.close();
+  });
+
+  it("setProjectLifecycle and setProjectPinned write their columns", () => {
+    const store = new StateStore(join(tmp, "state.db"));
+    const p = makeProject();
+    store.upsertProject(p);
+    const at = new Date("2026-06-01T00:00:00.000Z");
+    expect(store.setProjectLifecycle(p.id, "sleeping", at)).toBe(true);
+    expect(store.setProjectPinned(p.id, true)).toBe(true);
+    expect(store.getProjectRecord(p.id)).toMatchObject({
+      lifecycle: "sleeping",
+      lifecycleChangedAt: at.toISOString(),
+      pinned: true,
+    });
+    expect(store.setProjectLifecycle(projectId("unknown"), "awake", at)).toBe(false);
+    expect(store.setProjectPinned(projectId("unknown"), false)).toBe(false);
+    store.close();
+  });
+
+  it("CHECK constraints reject an unknown lifecycle or lifecycle_op", () => {
+    const store = new StateStore(join(tmp, "state.db"));
+    store.upsertProject(makeProject());
+    type Exec = { exec(sql: string): void };
+    const db = (store as unknown as { db: Exec })["db"];
+    expect(() => db.exec("UPDATE projects SET lifecycle = 'bogus'")).toThrow(
+      /CHECK constraint failed/,
+    );
+    expect(() => db.exec("UPDATE projects SET lifecycle_op = 'bogus'")).toThrow(
+      /CHECK constraint failed/,
+    );
+    expect(() => db.exec("UPDATE projects SET lifecycle_op = 'archiving'")).not.toThrow();
+    expect(store.listProjects()[0]?.lifecycleOp).toBe("archiving");
+    store.close();
+  });
+});

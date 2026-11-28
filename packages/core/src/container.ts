@@ -75,6 +75,7 @@ import {
 import { type FilteringRules, loadFilteringRules, ProjectFilter } from "./filtering.js";
 import { combinedGitignore } from "./gitignore.js";
 import { ProjectIndexer, Reconciler } from "./indexing/index.js";
+import { createProjectActivity, type ProjectActivity } from "./lifecycle/index.js";
 import type { FileId, Project, ProjectId } from "./models.js";
 import { applyNetworkSettings } from "./network.js";
 import { BackgroundGate, PowerSource } from "./power.js";
@@ -113,6 +114,12 @@ export interface Runtime {
   readonly indexer: ProjectIndexer;
   readonly reconciler: Reconciler;
   readonly searcher: WorkspaceSearcher;
+  /**
+   * Per-process project-use tracker (#592). Scoped searches and tool
+   * calls, accepted watcher events and activation touch it; reconciles,
+   * backfills, health scoring and admin reads never do.
+   */
+  readonly activity: ProjectActivity;
   readonly enrichments: EnrichmentQueue;
   /**
    * Per-runtime probe cache for external analyzer binaries (CORE-11).
@@ -755,7 +762,15 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
     },
   });
   const reconciler = new Reconciler(state, indexer);
-  const searcher = new WorkspaceSearcher(vectors, embeddings, discovery, state, config.retrieval);
+  const activity = createProjectActivity(state);
+  const searcher = new WorkspaceSearcher(
+    vectors,
+    embeddings,
+    discovery,
+    state,
+    config.retrieval,
+    activity,
+  );
 
   // Live compaction state — mutated by compactVectors() so /api/status can
   // show a "compacting" banner regardless of whether the pass was triggered
@@ -789,6 +804,7 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
     indexer,
     reconciler,
     searcher,
+    activity,
     enrichments,
     tools,
     backgroundGate,

@@ -5,6 +5,7 @@ import {
   makeProject,
   type Project,
   type ProjectId,
+  type ProjectRecord,
   type Runtime,
   StateStore,
   summarizeUsage,
@@ -19,6 +20,7 @@ import type {
   OrphanRow,
   ProjectDetailPayload,
   ProjectHealth,
+  ProjectLifecycleView,
   ProjectStats,
   ProjectsPayload,
   ProjectsRow,
@@ -110,6 +112,8 @@ export function mountProjects(
       // this endpoint previously loaded every file row per project to
       // derive these three scalars (#455).
       const fileStats = state.fileStatsByProject();
+      // Lifecycle record per project (#592), from one listProjects() call.
+      const lifecycleOf = lifecycleLookup(state.listProjects());
       const rebuilds = rebuildTracker.snapshot();
       // Persisted rebuild intent (survives daemon restart). Lets the
       // UI render "resuming rebuild…" on rows whose rebuild was
@@ -198,6 +202,7 @@ export function mountProjects(
           absorbedMarkers,
           reconciling,
           value: valueByProject.get(project.id) ?? null,
+          lifecycle: lifecycleOf(project.id),
         };
       };
 
@@ -223,6 +228,7 @@ export function mountProjects(
         markerKind: i.markerKind,
         known: i.known,
         indexBytes: i.known ? (indexBytesByProject.get(i.project.id) ?? 0) : null,
+        lifecycle: lifecycleOf(i.project.id),
       }));
       const orphaned: OrphanRow[] = inventory.orphaned.map((o) => ({
         ...buildRow(o.project, o.lastReconciledAt, null, null, true),
@@ -361,6 +367,7 @@ export function mountProjects(
               }
             : null,
         value: detailValue,
+        lifecycle: toLifecycleView(state.getProjectRecord(project.id)),
       };
       const stats = projectStats(state, project.id);
       const payload: ProjectDetailPayload = { project: row, stats };
@@ -390,6 +397,7 @@ export function mountProjects(
     try {
       const rt = await getRuntime();
       rt.state.upsertProjectWithActive(project, true);
+      rt.activity.touch(project.id, "user");
 
       // Attach a watcher live so the newly-active project gets indexed
       // incrementally without a daemon restart. Idempotent — if a watcher
@@ -518,6 +526,8 @@ async function attachWatcher(
     debounceMs: config.watcher.debounceMs,
     onEvent: (event, relPath) => {
       console.error(`[loctx watch] ${event}\t${project.name}/${relPath}`);
+      // An accepted file event is use of the project (#592).
+      rt.activity.touch(project.id, "watch");
     },
     onError: (event, relPath, err) => {
       console.error(`[watcher] ${event} ${relPath}: ${err.message}`);
@@ -758,6 +768,25 @@ function extensionOf(relPath: string): string {
   // either; require the dot to appear AFTER the last slash.
   if (lastDot <= lastSlash + 1) return "<none>";
   return relPath.slice(lastDot);
+}
+
+/** The `lifecycle` field of a projects row (#592); null without a state row. */
+function toLifecycleView(record: ProjectRecord | null | undefined): ProjectLifecycleView | null {
+  if (record === null || record === undefined) return null;
+  return {
+    state: record.lifecycle,
+    pinned: record.pinned,
+    lastActivityAt: record.lastActivityAt,
+    changedAt: record.lifecycleChangedAt,
+  };
+}
+
+/** One Map over a single listProjects() result, so rows cost no extra queries. */
+function lifecycleLookup(
+  records: ReadonlyArray<ProjectRecord>,
+): (id: string) => ProjectLifecycleView | null {
+  const byId = new Map<string, ProjectRecord>(records.map((r) => [r.id, r]));
+  return (id) => toLifecycleView(byId.get(id));
 }
 
 /** Newest-first snapshots → the compact row summary; null when never scored. */

@@ -6,16 +6,28 @@
  * service-level tests; here we drive the route contract.
  */
 
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { makeProject, type Runtime } from "@loctx/core";
+import {
+  type ActivitySource,
+  buildRuntime,
+  makeProject,
+  type ProjectId,
+  type Runtime,
+  WatcherRegistry,
+} from "@loctx/core";
 import { Hono } from "hono";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { makeTestConfig } from "../../../../../packages/core/tests/helpers/config.js";
+import { mountDuplicates } from "../../../server/api/duplicates.js";
+import { mountHealth } from "../../../server/api/health.js";
 import { mountProjects } from "../../../server/api/projects.js";
+import { mountQuality } from "../../../server/api/quality.js";
 import { registerErrorBoundary } from "../../../server/lib/http-errors.js";
 import { createRebuildTracker, type RebuildTracker } from "../../../server/lib/rebuild-tracker.js";
-import { fakeConfig, fakeRuntime, postJson } from "../helpers/harness.js";
+import type { ProjectsPayload } from "../../../shared/contracts.js";
+import { fakeConfig, fakeRuntime, postJson, recordingActivity } from "../helpers/harness.js";
 
 let root: string;
 let demoRoot: string;
@@ -102,6 +114,29 @@ describe("POST /api/projects/activate", () => {
   });
 });
 
+describe("POST /api/projects/activate activity (#592)", () => {
+  it("touches the activated project with source user, after the upsert", async () => {
+    const order: string[] = [];
+    const { activity, touches } = recordingActivity();
+    const { app } = lifecycleApp({
+      state: {
+        upsertProjectWithActive: () => {
+          order.push("upsert");
+        },
+      } as Partial<Runtime["state"]>,
+      activity: {
+        touch: (id: ProjectId, source: ActivitySource) => {
+          order.push("touch");
+          activity.touch(id, source);
+        },
+      },
+    });
+    expect((await postJson(app, "/api/projects/activate", { path: demoRoot })).status).toBe(200);
+    expect(touches).toEqual([{ projectId: demoId, source: "user" }]);
+    expect(order).toEqual(["upsert", "touch"]);
+  });
+});
+
 describe("POST /api/projects/deactivate", () => {
   it("400s without a path, 404s an unknown project, 200s a known one", async () => {
     const flips: Array<{ id: string; active: boolean }> = [];
@@ -162,5 +197,123 @@ describe("POST /api/projects/deactivate", () => {
     await vi.waitFor(() => {
       expect(sawAbort).toBe(true);
     });
+  });
+});
+
+/**
+ * #592 against a real runtime (fake embeddings) and a real state DB: the
+ * lifecycle object on every projects row, admin page reads that never
+ * touch, and the watcher attached by activate touching on an accepted
+ * event. New rows start with last_activity_at NULL, so a stray touch
+ * shows up as a non-null value.
+ */
+describe("project lifecycle surfaces on a real runtime (#592)", () => {
+  let tmp: string;
+  let workspace: string;
+  let runtime: Runtime;
+  let registry: WatcherRegistry;
+  let app: Hono;
+  let tracker: RebuildTracker;
+  let sources: string[];
+  const saved: Record<string, string | undefined> = {};
+
+  const dirs = (name: string): string => {
+    const root = join(workspace, name);
+    mkdirSync(join(root, "src"), { recursive: true });
+    mkdirSync(join(root, ".git"), { recursive: true });
+    writeFileSync(join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(join(root, "src", "app.ts"), "export const answer = 42;\n");
+    return root;
+  };
+
+  beforeEach(async () => {
+    tmp = realpathSync(mkdtempSync(join(tmpdir(), "loctx-lifecycle-real-")));
+    for (const key of ["LOCTX_DATA_DIR", "LOCTX_CONFIG_DIR"]) saved[key] = process.env[key];
+    process.env["LOCTX_DATA_DIR"] = join(tmp, "data");
+    process.env["LOCTX_CONFIG_DIR"] = join(tmp, "cfg");
+    workspace = join(tmp, "ws");
+    const config = makeTestConfig(workspace, join(tmp, "data"));
+    runtime = await buildRuntime(config);
+    sources = [];
+    runtime.activity.onTouch((id, source) => sources.push(`${id}:${source}`));
+    registry = new WatcherRegistry();
+    tracker = createRebuildTracker();
+    app = new Hono();
+    registerErrorBoundary(app);
+    mountProjects(app, config, registry, async () => runtime, tracker);
+    mountQuality(app, async () => runtime);
+    mountHealth(app, async () => runtime);
+    mountDuplicates(app, async () => runtime);
+  });
+
+  afterEach(async () => {
+    for (const snap of registry.list()) await registry.get(snap.projectId)?.watcher.stop();
+    await runtime.close();
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  async function get(path: string): Promise<{ status: number; body: unknown }> {
+    const res = await app.request(path);
+    return { status: res.status, body: await res.json() };
+  }
+
+  function lastActivity(id: string): string | null {
+    return runtime.state.getProjectRecord(id as ProjectId)?.lastActivityAt ?? null;
+  }
+
+  it("rows carry lifecycle on active, inactive and orphaned; admin reads never touch", async () => {
+    const demo = makeProject(dirs("demo"));
+    const idle = makeProject(dirs("idle"));
+    dirs("fresh"); // discovered, never recorded
+    const gone = { id: "gone-1" as ProjectId, name: "gone", root: join(tmp, "elsewhere") };
+    runtime.state.upsertProjectWithActive(demo, true);
+    runtime.state.upsertProjectWithActive(idle, false);
+    runtime.state.upsertProjectWithActive(gone, true);
+    runtime.state.setProjectPinned(demo.id, true);
+    await runtime.indexer.indexProject(demo);
+
+    const list = await get("/api/projects");
+    expect(list.status).toBe(200);
+    const payload = list.body as ProjectsPayload;
+    const fresh = { state: "awake", pinned: false, lastActivityAt: null, changedAt: null };
+    expect(payload.active.map((r) => [r.id, r.lifecycle])).toEqual([
+      [demo.id, { ...fresh, pinned: true }],
+    ]);
+    const inactive = new Map(payload.inactive.map((r) => [r.name, r.lifecycle]));
+    expect(inactive.get("idle")).toEqual(fresh);
+    expect(inactive.get("fresh")).toBeNull();
+    expect(payload.orphaned.map((r) => [r.id, r.lifecycle])).toEqual([[gone.id, fresh]]);
+
+    const detail = await get(`/api/projects/${demo.id}`);
+    expect(detail.status).toBe(200);
+    expect((detail.body as { project: { lifecycle: unknown } }).project.lifecycle).toEqual({
+      ...fresh,
+      pinned: true,
+    });
+    expect((await get(`/api/projects/${demo.id}/quality`)).status).toBe(200);
+    expect((await get(`/api/projects/${demo.id}/health`)).status).toBe(200);
+    expect((await get(`/api/find-duplicates?project=${demo.id}`)).status).toBe(200);
+
+    expect(sources).toEqual([]);
+    for (const id of [demo.id, idle.id, gone.id]) expect(lastActivity(id)).toBeNull();
+  });
+
+  it("activate touches with source user, and its watcher touches on an accepted event", async () => {
+    const root = dirs("demo");
+    const demo = makeProject(root);
+    const before = new Date().toISOString();
+    const res = await postJson(app, "/api/projects/activate", { path: root });
+    expect(res.status).toBe(200);
+    expect(sources).toEqual([`${demo.id}:user`]);
+    expect((lastActivity(demo.id) ?? "") >= before).toBe(true);
+    await vi.waitFor(() => expect(tracker.snapshot().get(demo.id)?.status).toBe("done"));
+    expect(registry.get(demo.id)).not.toBeNull();
+
+    writeFileSync(join(root, "src", "new.ts"), "export const fresh = 1;\n");
+    await vi.waitFor(() => expect(sources).toContain(`${demo.id}:watch`), { timeout: 5_000 });
   });
 });

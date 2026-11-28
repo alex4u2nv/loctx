@@ -4,6 +4,27 @@
 
 ## [Unreleased]
 
+### Added
+
+- loctx now records when each project was last used (#592), the first
+  step of the project lifecycle (#581). The state DB moves to schema 14,
+  which adds `lifecycle` (`awake`, `sleeping` or `archived`, enforced by
+  a CHECK), `lifecycle_changed_at`, `lifecycle_pinned`,
+  `last_activity_at`, `lifecycle_op` and `archive_bytes` to `projects`.
+  Upgraded rows start `awake` with their activity and change times set
+  to the upgrade time, so no project looks idle on day one. A scoped
+  search, a scoped `find_usages`, `find_literal`, `find_duplicates`,
+  `quality_report` or `refresh_workspace` call, `POST /api/find-literal`
+  with a `path`, an accepted watcher event and activating a project
+  each count as use. Workspace-wide calls, paths outside every project,
+  reconciles, analyzer backfills, health scoring and admin page reads
+  do not. Each process writes a project's timestamp at most once a
+  minute, the timestamp never moves backwards, and a failed write never
+  fails the request. `GET /api/projects` and `GET /api/projects/:id`
+  rows gain `lifecycle: { state, pinned, lastActivityAt, changedAt }`.
+  Nothing sleeps or archives yet; this release only records. A DB at
+  schema 14 refuses to open in an older loctx, as with every bump.
+
 ### Changed
 
 - `lizard`, `semgrep` and `ast-grep` run once per batch of files instead

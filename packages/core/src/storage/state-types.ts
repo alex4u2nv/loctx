@@ -3,7 +3,36 @@
  * state.ts). Pure types — no db access.
  */
 
-import type { AnalyzerMetadata, FileId, ProjectId, SymbolRef, SymbolRefKind } from "../models.js";
+import type { LifecycleState, PersistedLifecycleOp } from "../lifecycle/types.js";
+import type {
+  AnalyzerMetadata,
+  FileId,
+  Project,
+  ProjectId,
+  SymbolRef,
+  SymbolRefKind,
+} from "../models.js";
+
+/**
+ * One `projects` row as {@link StateStore.listProjects} returns it.
+ * A superset of the pre-#592 row shape, so older callers compile as-is.
+ */
+export interface ProjectRecord extends Project {
+  readonly lastIndexedAt: string | null;
+  readonly lastReconciledAt: string | null;
+  /** User opt-in (`projects.active`). Unrelated to `lifecycle`. */
+  readonly active: boolean;
+  readonly lifecycle: LifecycleState;
+  /** When `lifecycle` last changed; the migration time for pre-v14 rows. */
+  readonly lifecycleChangedAt: string | null;
+  /** Exempt from automatic sleep and archive (#593). */
+  readonly pinned: boolean;
+  /** Last recorded use (#592); null until a new row's first touch. */
+  readonly lastActivityAt: string | null;
+  readonly lifecycleOp: PersistedLifecycleOp | null;
+  readonly archiveBytes: number | null;
+  readonly rebuildPendingAt: string | null;
+}
 
 export interface FileState {
   readonly fileId: FileId;

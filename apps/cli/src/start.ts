@@ -562,8 +562,9 @@ function warnIfNofileLow(projectCount: number): void {
 
 // ---- watchers ----------------------------------------------------------
 
-async function startWatchers(
-  runtime: Runtime,
+/** Exported for the #592 watcher-activity test; the daemon is its only caller. */
+export async function startWatchers(
+  runtime: Pick<Runtime, "indexer" | "activity">,
   projects: ReadonlyArray<Project>,
   config: Config,
   registry: WatcherRegistry,
@@ -579,6 +580,8 @@ async function startWatchers(
         debounceMs: config.watcher.debounceMs,
         onEvent: (event, relPath) => {
           console.error(`[loctx watch] ${event}\t${project.name}/${relPath}`);
+          // An accepted file event is use of the project (#592).
+          runtime.activity.touch(project.id, "watch");
         },
         onError: (event, relPath, err) => {
           console.error(`[watcher] ${event} ${relPath}: ${err.message}`);

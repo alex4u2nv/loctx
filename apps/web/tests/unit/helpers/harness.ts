@@ -50,6 +50,22 @@ export interface FakeRuntimeParts {
   readonly indexer?: Partial<Runtime["indexer"]>;
   readonly vectors?: Partial<Runtime["vectors"]>;
   readonly compactVectors?: Runtime["compactVectors"];
+  readonly activity?: Partial<Runtime["activity"]>;
+}
+
+/** A tracker that records every touch, for the #592 activity tests. */
+export function recordingActivity(): {
+  readonly activity: Runtime["activity"];
+  readonly touches: Array<{ projectId: string; source: string }>;
+} {
+  const touches: Array<{ projectId: string; source: string }> = [];
+  const activity: Runtime["activity"] = {
+    touch: (projectId, source) => {
+      touches.push({ projectId, source });
+    },
+    onTouch: () => () => undefined,
+  };
+  return { activity, touches };
 }
 
 /**
@@ -104,6 +120,7 @@ export function fakeRuntime(parts: FakeRuntimeParts = {}): Runtime {
       ...parts.vectors,
     },
     compactVectors: parts.compactVectors ?? (async () => ({ beforeBytes: 0, afterBytes: 0 })),
+    activity: { touch: () => undefined, onTouch: () => () => undefined, ...parts.activity },
   } as unknown as Runtime;
 }
 
