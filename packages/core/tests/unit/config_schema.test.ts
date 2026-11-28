@@ -4,13 +4,21 @@
  * their "current value" from (SRV-8).
  */
 
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { loadConfig } from "../../src/config.js";
 import {
   CONFIG_SCHEMA,
   effectiveSettings,
   getField,
   validatePatch,
 } from "../../src/config-schema.js";
+import { mkTmpDir, rmTmpDir } from "../helpers/tmp.js";
+
+function restoreEnv(name: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
 
 const FAKE_CONFIG = {
   workspaceRoots: ["/ws"],
@@ -66,5 +74,39 @@ describe("analyzers.duplicates.winnow (#586)", () => {
     expect(validatePatch({ [key]: 200 })).toEqual([]);
     expect(validatePatch({ [key]: 0 })).toHaveLength(1);
     expect(validatePatch({ [key]: 201 })).toHaveLength(1);
+  });
+});
+
+describe("embedding.idleUnloadMinutes (#588)", () => {
+  const key = "embedding.idleUnloadMinutes";
+
+  it("is in the schema with bounds 0..1440 and the same default as loadConfig", () => {
+    expect(getField(key)).toMatchObject({
+      yamlPath: ["embedding", "idle_unload_minutes"],
+      type: "int",
+      default: 10,
+      min: 0,
+      max: 1440,
+    });
+    // Point the data/config dirs at a temp dir: loadConfig creates them.
+    const tmp = mkTmpDir("loctx-schema-");
+    const saved = { data: process.env["LOCTX_DATA_DIR"], cfg: process.env["LOCTX_CONFIG_DIR"] };
+    process.env["LOCTX_DATA_DIR"] = join(tmp, "data");
+    process.env["LOCTX_CONFIG_DIR"] = join(tmp, "cfg");
+    try {
+      const config = loadConfig({ configPath: join(tmp, "missing.yaml") });
+      expect(getField(key)?.default).toBe(config.embedding.idleUnloadMinutes);
+    } finally {
+      restoreEnv("LOCTX_DATA_DIR", saved.data);
+      restoreEnv("LOCTX_CONFIG_DIR", saved.cfg);
+      rmTmpDir(tmp);
+    }
+  });
+
+  it("accepts the bounds and rejects -1 and 1441", () => {
+    expect(validatePatch({ [key]: 0 })).toEqual([]);
+    expect(validatePatch({ [key]: 1440 })).toEqual([]);
+    expect(validatePatch({ [key]: -1 })).toHaveLength(1);
+    expect(validatePatch({ [key]: 1441 })).toHaveLength(1);
   });
 });

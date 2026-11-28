@@ -703,6 +703,10 @@ SELECT identity FROM collections WHERE name = ?;
 -- :name list_collections
 SELECT name FROM collections ORDER BY name;
 
+-- :name list_collection_identities
+-- Newest first, so the first identity that matches a model wins (#588).
+SELECT name, identity, created_at FROM collections ORDER BY created_at DESC;
+
 -- :name insert_collection
 INSERT INTO collections (name, identity, created_at) VALUES (?, ?, ?);
 

@@ -91,6 +91,16 @@ export const CONFIG_SCHEMA: ReadonlyArray<SectionSchema> = Object.freeze([
         type: "bool",
         default: true,
       },
+      {
+        key: "embedding.idleUnloadMinutes",
+        yamlPath: ["embedding", "idle_unload_minutes"],
+        label: "idle_unload_minutes",
+        help: "Release the model after this many idle minutes; the next search or index reloads it. 0 = never unload.",
+        type: "int",
+        default: 10,
+        min: 0,
+        max: 1440,
+      },
     ],
   },
   {

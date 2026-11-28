@@ -57,6 +57,12 @@ export interface EmbeddingConfig {
   readonly model: string;
   readonly normalize: boolean;
   /**
+   * Minutes with no embed call before the local model's ONNX session is
+   * released (#588). The next search or index reloads it. 0 = never
+   * unload. Read on every idle-timer arm, so a hot reload applies.
+   */
+  readonly idleUnloadMinutes: number;
+  /**
    * Run-time override sourced from `LOCTX_EMBEDDING_PROVIDER`. When set to
    * `"fake"` the container substitutes the deterministic fake provider; any
    * other value defers to `provider`/`model`. Read once at `loadConfig` so
@@ -346,6 +352,7 @@ const DEFAULT_EMBEDDING: EmbeddingConfig = Object.freeze({
   provider: "huggingface-transformers",
   model: "Xenova/all-MiniLM-L6-v2",
   normalize: true,
+  idleUnloadMinutes: 10,
 });
 
 const DEFAULT_WATCHER: WatcherConfig = Object.freeze({
@@ -633,6 +640,15 @@ function mergeEmbedding(
     provider: pick("embedding.provider", "provider", STR, DEFAULT_EMBEDDING.provider),
     model: pick("embedding.model", "model", STR, DEFAULT_EMBEDDING.model),
     normalize: pick("embedding.normalize", "normalize", BOOL, DEFAULT_EMBEDDING.normalize),
+    idleUnloadMinutes: Math.min(
+      1440,
+      pick(
+        "embedding.idleUnloadMinutes",
+        "idle_unload_minutes",
+        INT_NON_NEG,
+        DEFAULT_EMBEDDING.idleUnloadMinutes,
+      ),
+    ),
   };
   if (env.embeddingProvider !== undefined) {
     sources["embedding.providerOverride"] = "env";

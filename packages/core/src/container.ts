@@ -63,6 +63,8 @@ import { DEFAULT_PROJECT_MARKERS, type MarkerSpec, WorkspaceDiscovery } from "./
 import {
   type EmbeddingProvider,
   FakeEmbeddingProvider,
+  findModel,
+  LOCAL_PROVIDER_ID,
   LocalEmbeddingProvider,
 } from "./embeddings/index.js";
 import { type FilteringRules, loadFilteringRules, ProjectFilter } from "./filtering.js";
@@ -515,10 +517,10 @@ function buildDiscovery(config: Config): WorkspaceDiscovery {
 /**
  * The slice of {@link Runtime} that needs no embedding model: SQLite
  * state plus workspace discovery. For CLI commands that only read or
- * delete index rows (`find-usages`, `purge` no-daemon fallbacks),
- * {@link buildRuntime} was overkill — its unconditional
- * `embeddings.ensureReady()` loads the ~90MB ONNX model and costs
- * seconds of latency for work that never embeds anything (#448).
+ * delete index rows (`find-usages`, `purge` no-daemon fallbacks).
+ * {@link buildRuntime} no longer loads the ONNX model at boot when the
+ * embedding identity is known up front (#588), but it still opens the
+ * vector store and probes analyzers, which this work never needs (#448).
  */
 export interface StateRuntime {
   readonly config: Config;
@@ -528,7 +530,7 @@ export interface StateRuntime {
 }
 
 /**
- * Build a state-only runtime: no embedding warmup, no vector-store
+ * Build a state-only runtime: no embedding provider, no vector-store
  * construction, no analyzer probes. Synchronous — there is nothing to
  * await. See {@link StateRuntime} for when to prefer this over
  * {@link buildRuntime}.
@@ -551,7 +553,7 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
   applyNetworkSettings(config.network);
   const rules = loadFilteringRules();
   const state = new StateStore(config.paths.stateDb);
-  const embeddings = createEmbeddings(config);
+  const embeddings = createEmbeddings(config, state);
   const tools = new ToolProbeCache();
 
   // Probe the external analyzers active at boot so the first indexed file
@@ -565,9 +567,15 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
       }),
     );
   }
-  // Lazy providers (Local) need a warmup; in-process providers (Fake) skip it.
-  await embeddings.ensureReady?.();
-  const vectors = createVectorStore(config.paths.vectorDir, embeddings.identity, state);
+  // Keep the boot-time trust / network gate: an untrusted model fails
+  // here, not on the first search (#588 R6).
+  embeddings.assertLoadable?.();
+  // The identity is usually known without the model (registry entry or a
+  // registered collection). Only an off-catalog model never indexed
+  // before needs the eager load. In-process providers (Fake) skip both.
+  const identity =
+    embeddings.knownIdentity?.() ?? (await embeddings.ensureReady?.()) ?? embeddings.identity;
+  const vectors = createVectorStore(config.paths.vectorDir, identity, state);
   const discovery = buildDiscovery(config);
 
   const filterFor = (project: Project): ProjectFilter =>
@@ -1126,15 +1134,25 @@ function parseLizardPayload(
   }
 }
 
-function createEmbeddings(config: Config): EmbeddingProvider {
+function createEmbeddings(config: Config, state: StateStore): EmbeddingProvider {
   if (config.embedding.providerOverride === "fake") {
     return new FakeEmbeddingProvider({ dimension: 16, normalize: config.embedding.normalize });
   }
+  const { model, normalize } = config.embedding;
+  // Registry first (curated), then the newest matching collections row.
+  // Neither needs the model loaded (#588).
+  const known =
+    findModel(model)?.dimension ??
+    state.findCollectionIdentity(LOCAL_PROVIDER_ID, model, normalize)?.dimension;
   return new LocalEmbeddingProvider({
-    modelName: config.embedding.model,
-    normalize: config.embedding.normalize,
-    // Pass the data dir so ensureReady() can consult the trusted-models
+    modelName: model,
+    normalize,
+    // Pass the data dir so the load gate can consult the trusted-models
     // store and skip the network gate for explicitly-downloaded models.
     dataDir: config.paths.dataDir,
+    ...(known !== undefined ? { knownDimension: known } : {}),
+    // Read on every arm: in the daemon `config` is the live object that
+    // reloadConfig mutates, so a changed value applies on the next arm.
+    idleUnloadMs: () => config.embedding.idleUnloadMinutes * 60_000,
   });
 }

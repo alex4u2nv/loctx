@@ -6,6 +6,20 @@
 
 ### Changed
 
+- Runtimes boot without loading the embedding model, and release it
+  when idle (#588). The dimension comes from the model registry, or
+  from the `collections` row of an off-catalog model that has indexed
+  before; only an off-catalog model never seen before still loads at
+  boot. An untrusted model with outbound access blocked still fails at
+  boot. New key `embedding.idle_unload_minutes` (default 10, 0 to 1440,
+  0 = never): after that long with no embed call the ONNX session is
+  disposed, and the next search or index reloads it (about 1 to 3 s for
+  MiniLM on a warm cache). A dispose that hangs past its timeout turns
+  idle unloading off for the process. `/api/status` adds
+  `runtime.embeddingLoaded`, and the status page shows the model as
+  loaded or unloaded. A registry entry whose dimension disagrees with
+  the model now fails the first load with
+  `EmbeddingDimensionMismatchError` instead of being masked.
 - `loctx-mcp` (stdio) bridges to a running daemon (#589). When the
   data dir's lockfile names a daemon with an HTTP port, `tools/list`
   and `tools/call` are forwarded to its `/mcp` endpoint, so a stdio

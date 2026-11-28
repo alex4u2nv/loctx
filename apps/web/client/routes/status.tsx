@@ -245,7 +245,12 @@ function DaemonCard({ status, baseUrl }: { status: StatusPayload; baseUrl: strin
           </>
         )}
         <dt>Model</dt>
-        <dd>{status.runtime.embeddingModel}</dd>
+        <dd>
+          {status.runtime.embeddingModel}{" "}
+          {status.runtime.embeddingLoaded
+            ? "(loaded)"
+            : "(unloaded; loads on next search or index)"}
+        </dd>
         <dt>Retrieval</dt>
         <dd>{status.runtime.retrievalMode}</dd>
       </dl>
