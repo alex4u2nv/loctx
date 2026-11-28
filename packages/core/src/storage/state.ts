@@ -45,6 +45,7 @@ import type {
   ChunkState,
   DuplicateGroup,
   DuplicateMember,
+  DuplicateWindowRow,
   FileEnrichmentRow,
   FileState,
   LexicalMatch,
@@ -56,7 +57,7 @@ import type {
   SymbolRefHit,
 } from "./state-types.js";
 
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 
 /** Snapshots kept per project by recordProjectHealth (#health). */
 export const HEALTH_HISTORY_KEEP = 100;
@@ -132,6 +133,10 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
   { version: 10, section: "schema_v10" },
   // project_health code-health snapshots (#health; IF NOT EXISTS, safe to re-run).
   { version: 11, section: "schema_v11" },
+  // duplicate_windows winnowed-window table (#586; IF NOT EXISTS, safe to
+  // re-run). Also deletes the old json `duplicates` enrichment rows so the
+  // startup backfill re-derives them into the new table.
+  { version: 12, section: "schema_v12" },
 ];
 
 export class CollectionIdentityMismatch extends Error {}
@@ -914,22 +919,12 @@ export class StateStore {
   // ---- duplicates aggregation (#65) -----------------------------------
 
   /**
-   * Cross-file aggregation of duplicate windows. Reads every
-   * `duplicates` enrichment row, groups windows by hash, and returns
-   * groups that hit at least `minMembers` distinct files. The
-   * per-file payloads are written by the duplicates analyzer; the
-   * grouping happens here at query time so we don't pay an N² cost
-   * during indexing. Output is sorted by group size (most-duplicated
-   * first).
-   */
-  /**
-   * Cross-file duplicate groups, hash-grouped in SQL (json_each over the
-   * windows) so we never materialise every token-window in JS — the old
-   * load-all-payloads-and-Map approach OOM-aborted the MCP process on a
-   * workspace with a large project. `projectId` scopes to one project;
-   * null spans the whole workspace. Output is capped (top groups by member
-   * count, members per group) so a heavily-duplicated workspace can't
-   * produce an unbounded response.
+   * Cross-file duplicate groups, hash-grouped in SQL over the winnowed
+   * `duplicate_windows` table (#586), so we never materialise every
+   * window in JS. `projectId` scopes to one project; null spans the
+   * whole workspace. Output is capped (top groups by member count,
+   * members per group) so a heavily-duplicated workspace can't produce
+   * an unbounded response. `hash` arrives as 16 hex chars from SQL.
    */
   findDuplicateGroups(minMembers = 2, projectId: string | null = null): DuplicateGroup[] {
     const MAX_GROUPS = 200;
@@ -994,7 +989,35 @@ export class StateStore {
    * rows from before a skip rule can't feed query-time aggregations.
    */
   deleteFileEnrichment(fileId: FileId, analyzer: string): void {
-    this.write("delete_file_enrichment", [fileId, analyzer]);
+    if (analyzer !== "duplicates") {
+      this.write("delete_file_enrichment", [fileId, analyzer]);
+      return;
+    }
+    // The duplicates result lives in two places (#586); drop both together
+    // so a skipped file can't keep feeding duplicate groups.
+    this.db.transaction(() => {
+      this.write("delete_duplicate_windows_for_file", [fileId]);
+      this.write("delete_file_enrichment", [fileId, analyzer]);
+    })();
+  }
+
+  /**
+   * Replace a file's duplicate windows and upsert its `duplicates`
+   * enrichment row in one transaction (#586). No-op when the file row is
+   * gone (the analyzer finished after a delete): the FK would reject the
+   * windows, and an orphan enrichment row has no use.
+   */
+  replaceDuplicateWindows(
+    row: FileEnrichmentRow,
+    windows: ReadonlyArray<DuplicateWindowRow>,
+  ): void {
+    this.db.transaction(() => {
+      if (this.readOne<{ ok: number }>("file_exists", [row.fileId]) === undefined) return;
+      this.write("delete_duplicate_windows_for_file", [row.fileId]);
+      const insert = this.prepare("insert_duplicate_window");
+      for (const w of windows) insert.run(w.hash, row.fileId, w.startLine, w.endLine);
+      this.upsertFileEnrichment(row);
+    })();
   }
 
   getFileEnrichment(fileId: FileId, analyzer: string): FileEnrichmentRow | null {

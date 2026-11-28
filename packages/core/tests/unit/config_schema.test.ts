@@ -5,7 +5,12 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { CONFIG_SCHEMA, effectiveSettings } from "../../src/config-schema.js";
+import {
+  CONFIG_SCHEMA,
+  effectiveSettings,
+  getField,
+  validatePatch,
+} from "../../src/config-schema.js";
 
 const FAKE_CONFIG = {
   workspaceRoots: ["/ws"],
@@ -40,5 +45,26 @@ describe("effectiveSettings", () => {
   it("reports undefined for sections the config tree doesn't carry", () => {
     const settings = effectiveSettings({});
     expect(settings.find((s) => s.key === "daemon.port")?.value).toBeUndefined();
+  });
+});
+
+describe("analyzers.duplicates.winnow (#586)", () => {
+  const key = "analyzers.duplicates.winnow";
+
+  it("is in the schema with default 25 and bounds 1..200", () => {
+    expect(getField(key)).toMatchObject({
+      yamlPath: ["analyzers", "duplicates", "winnow"],
+      type: "int",
+      default: 25,
+      min: 1,
+      max: 200,
+    });
+  });
+
+  it("accepts the bounds and rejects 0 and 201", () => {
+    expect(validatePatch({ [key]: 1 })).toEqual([]);
+    expect(validatePatch({ [key]: 200 })).toEqual([]);
+    expect(validatePatch({ [key]: 0 })).toHaveLength(1);
+    expect(validatePatch({ [key]: 201 })).toHaveLength(1);
   });
 });

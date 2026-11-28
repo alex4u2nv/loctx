@@ -38,6 +38,7 @@ const CFG = {
   dupEnabled: "analyzers.duplicates.enabled",
   dupWindowSize: "analyzers.duplicates.windowSize",
   dupMinUniqueTokens: "analyzers.duplicates.minUniqueTokens",
+  dupWinnow: "analyzers.duplicates.winnow",
   dupSemantic: "analyzers.duplicates.semantic",
   dupSemanticThreshold: "analyzers.duplicates.semanticThreshold",
   dupSemanticMaxChunks: "analyzers.duplicates.semanticMaxChunks",
@@ -426,6 +427,7 @@ const DUPLICATES_KEYS: ReadonlyArray<string> = [
   CFG.dupEnabled,
   CFG.dupWindowSize,
   CFG.dupMinUniqueTokens,
+  CFG.dupWinnow,
   CFG.dupSemantic,
   CFG.dupSemanticThreshold,
   CFG.dupSemanticMaxChunks,
@@ -468,6 +470,18 @@ function DuplicatesCard({ reader, writer }: CardProps) {
           max={1000}
           disabled={disabled}
           onSave={(v) => void writer.save(CFG.dupMinUniqueTokens, v)}
+        />
+      </SettingRow>
+      <SettingRow
+        label="Winnow"
+        help="Store one window per this many consecutive windows. Clones of window size + winnow - 1 tokens are always found; 1 stores every window."
+      >
+        <NumField
+          value={reader.num(CFG.dupWinnow, 25)}
+          min={1}
+          max={200}
+          disabled={disabled}
+          onSave={(v) => void writer.save(CFG.dupWinnow, v)}
         />
       </SettingRow>
       <SettingRow

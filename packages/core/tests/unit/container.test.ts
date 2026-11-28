@@ -49,6 +49,13 @@ afterEach(() => {
   rmTmpDir(tmp);
 });
 
+/** duplicate_windows row count for one file (#586), via the store's private handle. */
+function windowRows(state: unknown, fileId: string): number {
+  type Db = { prepare(sql: string): { get(id: string): { n: number } } };
+  const db = (state as { db: Db })["db"];
+  return db.prepare("SELECT COUNT(*) AS n FROM duplicate_windows WHERE file_id = ?").get(fileId).n;
+}
+
 function descriptor(name: string) {
   const found = ANALYZERS.find((a) => a.name === name);
   if (found === undefined) throw new Error(`no ANALYZERS row for '${name}'`);
@@ -74,6 +81,7 @@ function semgrepOnlyAnalyzers(semgrep: {
       enabled: false,
       windowSize: 50,
       minUniqueTokens: 15,
+      winnow: 25,
       semantic: false,
       semanticThreshold: 92,
       semanticMaxChunks: 3000,
@@ -539,6 +547,7 @@ describe("quality analyzer end-to-end (#522)", () => {
         enabled: true,
         windowSize: 5,
         minUniqueTokens: 1,
+        winnow: 1,
         semantic: false,
         semanticThreshold: 92,
         semanticMaxChunks: 3000,
@@ -551,21 +560,112 @@ describe("quality analyzer end-to-end (#522)", () => {
       await runtime.indexer.indexProject(project);
       await runtime.enrichments.drainAll();
       // Simulate a pre-skip-rule row: the v2 skip means indexing wrote
-      // nothing for LICENSE, so plant a stale v1 row directly.
-      runtime.state.upsertFileEnrichment({
-        fileId: licenseId,
-        analyzer: "duplicates",
-        analyzerVersion: 1,
-        contentSha: "stale",
-        status: "complete",
-        payloadJson: JSON.stringify({ windows: [], windowSize: 5, minUniqueTokens: 1 }),
-      });
+      // nothing for LICENSE, so plant a stale row (and windows) directly.
+      runtime.state.replaceDuplicateWindows(
+        {
+          fileId: licenseId,
+          analyzer: "duplicates",
+          analyzerVersion: 1,
+          contentSha: "stale",
+          status: "complete",
+          payloadJson: JSON.stringify({ windowSize: 5, minUniqueTokens: 1 }),
+        },
+        [{ hash: 1n, startLine: 1, endLine: 5 }],
+      );
       expect(runtime.state.getFileEnrichment(licenseId, "duplicates")).not.toBeNull();
+      expect(windowRows(runtime.state, licenseId)).toBe(1);
 
       await runtime.backfillAnalyzers(["duplicates"]);
       await runtime.enrichments.drainAll();
-      // The skip rule fired during backfill and swept the stale row.
+      // The skip rule fired during backfill and swept the stale row and
+      // its windows (#586).
       expect(runtime.state.getFileEnrichment(licenseId, "duplicates")).toBeNull();
+      expect(windowRows(runtime.state, licenseId)).toBe(0);
+    } finally {
+      await runtime.close();
+    }
+  });
+});
+
+describe("duplicates persistence (#586)", () => {
+  function duplicatesOnlyAnalyzers(): AnalyzerConfig {
+    const base = semgrepOnlyAnalyzers({ ruleDirs: [], registryConfig: "", enabled: false });
+    return Object.freeze({
+      ...base,
+      duplicates: Object.freeze({ ...base.duplicates, enabled: true }),
+    });
+  }
+
+  function writeProject(projectRoot: string): void {
+    mkdirSync(join(projectRoot, "src"), { recursive: true });
+    mkdirSync(join(projectRoot, ".git"), { recursive: true });
+    writeFileSync(join(projectRoot, ".git", "HEAD"), "ref: refs/heads/main\n");
+    // ~3000 distinct-ish tokens: plenty of windows at the defaults.
+    const body = Array.from(
+      { length: 600 },
+      (_, i) =>
+        `export function fn${i}(arg${i % 7}) { return helper${i % 13}(arg${i % 7}, ${i}); }`,
+    ).join("\n");
+    writeFileSync(join(projectRoot, "src", "big.ts"), `${body}\n`);
+  }
+
+  it("indexing writes window rows plus a small summary payload", async () => {
+    const projectRoot = join(tmp, "demo");
+    writeProject(projectRoot);
+    const runtime = await buildRuntime(
+      makeTestConfig(projectRoot, join(tmp, "data"), { analyzers: duplicatesOnlyAnalyzers() }),
+    );
+    try {
+      const project = Object.freeze({ id: projectId("demo-1"), name: "demo", root: projectRoot });
+      await runtime.indexer.indexProject(project);
+      await runtime.enrichments.drainAll();
+      const fileId = fileIdFor(project, join("src", "big.ts"));
+      const row = runtime.state.getFileEnrichment(fileId, "duplicates");
+      expect(row?.status).toBe("complete");
+      const payloadJson = row?.payloadJson ?? "";
+      expect(Buffer.byteLength(payloadJson)).toBeLessThan(512);
+      const summary = JSON.parse(payloadJson) as Record<string, unknown>;
+      expect(summary).not.toHaveProperty("windows");
+      expect(summary["winnow"]).toBe(25);
+      const rows = windowRows(runtime.state, fileId);
+      expect(rows).toBeGreaterThan(0);
+      expect(summary["storedWindows"]).toBe(rows);
+      expect(rows).toBeLessThan(Number(summary["candidateWindows"]));
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("a failed duplicates run leaves the file with zero window rows", async () => {
+    const projectRoot = join(tmp, "demo");
+    writeProject(projectRoot);
+    const runtime = await buildRuntime(
+      makeTestConfig(projectRoot, join(tmp, "data"), { analyzers: duplicatesOnlyAnalyzers() }),
+    );
+    try {
+      const project = Object.freeze({ id: projectId("demo-1"), name: "demo", root: projectRoot });
+      await runtime.indexer.indexProject(project);
+      await runtime.enrichments.drainAll();
+      const fileId = fileIdFor(project, join("src", "big.ts"));
+      expect(windowRows(runtime.state, fileId)).toBeGreaterThan(0);
+
+      // Re-run through the real result sink with a runner that throws.
+      runtime.enrichments.enqueue({
+        id: `duplicates:${fileId}`,
+        analyzer: "duplicates",
+        analyzerVersion: descriptor("duplicates").version,
+        contentSha: "changed",
+        fileId,
+        project,
+        absPath: join(projectRoot, "src", "big.ts"),
+        run: async () => {
+          throw new Error("forced failure");
+        },
+      } as Parameters<typeof runtime.enrichments.enqueue>[0]);
+      await runtime.enrichments.drainAll();
+
+      expect(runtime.state.getFileEnrichment(fileId, "duplicates")?.status).toBe("failed");
+      expect(windowRows(runtime.state, fileId)).toBe(0);
     } finally {
       await runtime.close();
     }

@@ -437,7 +437,7 @@ function checkAnalyzers({ config }: DoctorContext): DoctorCheck[] {
       name: "analyzers.duplicates",
       status: "ok",
       detail: config.analyzers.duplicates.enabled
-        ? `enabled, window=${config.analyzers.duplicates.windowSize}, minTokens=${config.analyzers.duplicates.minUniqueTokens}`
+        ? `enabled, window=${config.analyzers.duplicates.windowSize}, minTokens=${config.analyzers.duplicates.minUniqueTokens}, winnow=${config.analyzers.duplicates.winnow}`
         : "disabled (set analyzers.duplicates.enabled = true to opt in)",
     });
   }

@@ -270,9 +270,10 @@ export const tools = {
         "analyzers.duplicates.enabled is false in config — enable it and restart the daemon.";
     }
 
-    // Optional project scope. Unscoped find_duplicates over a workspace
-    // with a large project is expensive (the analyzer emits a 50-token
-    // window per line); pass `path` to narrow to one project.
+    // Optional project scope. Unscoped find_duplicates groups every
+    // stored window in the workspace (winnowed since #586, so roughly
+    // 1 in 13 token windows at the default winnow); pass `path` to
+    // narrow to one project.
     const path = confinedPath(runtime, v.getStr(data, "path"));
     const warnings: string[] = [];
     let projectId: string | null = null;

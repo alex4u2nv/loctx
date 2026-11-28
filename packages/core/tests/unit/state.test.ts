@@ -1248,46 +1248,20 @@ describe("StateStore", () => {
     store.upsertFile(fb);
     store.upsertFile(fc);
 
-    const sharedHash = "abc123";
-    const uniqueHash = "unique";
-
-    store.upsertFileEnrichment({
-      fileId: fa.fileId,
-      analyzer: "duplicates",
-      analyzerVersion: 1,
-      contentSha: fa.contentSha,
-      status: "complete",
-      payloadJson: JSON.stringify({
-        windows: [{ hash: sharedHash, startLine: 5, endLine: 25 }],
-      }),
-    });
-    store.upsertFileEnrichment({
-      fileId: fb.fileId,
-      analyzer: "duplicates",
-      analyzerVersion: 1,
-      contentSha: fb.contentSha,
-      status: "complete",
-      payloadJson: JSON.stringify({
-        windows: [{ hash: sharedHash, startLine: 10, endLine: 30 }],
-      }),
-    });
-    store.upsertFileEnrichment({
-      fileId: fc.fileId,
-      analyzer: "duplicates",
-      analyzerVersion: 1,
-      contentSha: fc.contentSha,
-      status: "complete",
-      payloadJson: JSON.stringify({
-        windows: [{ hash: uniqueHash, startLine: 1, endLine: 20 }],
-      }),
-    });
+    const sharedHash = 0xabc123n;
+    const uniqueHash = 0x77n;
+    storeWindows(store, fa, [{ hash: sharedHash, startLine: 5, endLine: 25 }]);
+    storeWindows(store, fb, [{ hash: sharedHash, startLine: 10, endLine: 30 }]);
+    storeWindows(store, fc, [{ hash: uniqueHash, startLine: 1, endLine: 20 }]);
 
     const groups = store.findDuplicateGroups();
     expect(groups).toHaveLength(1);
-    expect(groups[0]?.hash).toBe(sharedHash);
-    expect(groups[0]?.members.length).toBe(2);
-    const fileIds = groups[0]?.members.map((m) => m.fileId).sort();
-    expect(fileIds).toEqual(["f-a", "f-b"]);
+    expect(groups[0]?.hash).toBe("0000000000abc123");
+    expect(groups[0]?.hash).toMatch(/^[0-9a-f]{16}$/);
+    expect(groups[0]?.members).toEqual([
+      { fileId: "f-a", startLine: 5, endLine: 25 },
+      { fileId: "f-b", startLine: 10, endLine: 30 },
+    ]);
   });
 
   it("findDuplicateGroups scopes to one project when projectId is given", () => {
@@ -1309,31 +1283,311 @@ describe("StateStore", () => {
       mk(p2, "p2-b", "b.ts"),
     ];
     for (const f of files) store.upsertFile(f);
-    const win = (h: string): string =>
-      JSON.stringify({ windows: [{ hash: h, startLine: 1, endLine: 20 }] });
-    const enrich = (f: FileState, h: string): void =>
-      store.upsertFileEnrichment({
-        fileId: f.fileId,
-        analyzer: "duplicates",
-        analyzerVersion: 1,
-        contentSha: f.contentSha,
-        status: "complete",
-        payloadJson: win(h),
-      });
-    enrich(files[0] as FileState, "h1"); // p1 duplicate pair
-    enrich(files[1] as FileState, "h1");
-    enrich(files[2] as FileState, "h2"); // p2 duplicate pair
-    enrich(files[3] as FileState, "h2");
+    const enrich = (f: FileState, h: bigint): void =>
+      storeWindows(store, f, [{ hash: h, startLine: 1, endLine: 20 }]);
+    enrich(files[0] as FileState, 1n); // p1 duplicate pair
+    enrich(files[1] as FileState, 1n);
+    enrich(files[2] as FileState, 2n); // p2 duplicate pair
+    enrich(files[3] as FileState, 2n);
 
     expect(
       store
         .findDuplicateGroups(2)
         .map((g) => g.hash)
         .sort(),
-    ).toEqual(["h1", "h2"]);
+    ).toEqual(["0000000000000001", "0000000000000002"]);
     const scoped = store.findDuplicateGroups(2, "proj01");
     expect(scoped).toHaveLength(1);
-    expect(scoped[0]?.hash).toBe("h1");
+    expect(scoped[0]?.hash).toBe("0000000000000001");
+  });
+});
+
+// ---- duplicate_windows (#586) ------------------------------------------
+
+interface WindowFixture {
+  readonly hash: bigint;
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+function storeWindows(
+  store: StateStore,
+  f: FileState,
+  windows: ReadonlyArray<WindowFixture>,
+): void {
+  store.replaceDuplicateWindows(
+    {
+      fileId: f.fileId,
+      analyzer: "duplicates",
+      analyzerVersion: 3,
+      contentSha: f.contentSha,
+      status: "complete",
+      payloadJson: JSON.stringify({ storedWindows: windows.length }),
+    },
+    windows,
+  );
+}
+
+type RawDb = {
+  prepare(sql: string): {
+    all(...params: unknown[]): Array<Record<string, unknown>>;
+    get(...params: unknown[]): Record<string, unknown> | undefined;
+  };
+};
+
+function rawDb(store: StateStore): RawDb {
+  return (store as unknown as { db: RawDb })["db"];
+}
+
+function windowCount(store: StateStore, fileId?: string): number {
+  const db = rawDb(store);
+  const row =
+    fileId === undefined
+      ? db.prepare("SELECT COUNT(*) AS n FROM duplicate_windows").get()
+      : db.prepare("SELECT COUNT(*) AS n FROM duplicate_windows WHERE file_id = ?").get(fileId);
+  return Number(row?.["n"] ?? 0);
+}
+
+describe("StateStore duplicate_windows (#586)", () => {
+  function twoFiles(store: StateStore): [FileState, FileState] {
+    const project = makeProject();
+    store.upsertProject(project);
+    const fa: FileState = { ...fileState(project), fileId: toFileId("f-a"), relPath: "a.ts" };
+    const fb: FileState = { ...fileState(project), fileId: toFileId("f-b"), relPath: "b.ts" };
+    store.upsertFile(fa);
+    store.upsertFile(fb);
+    return [fa, fb];
+  }
+
+  it("negative and near-2^63 hashes round-trip exactly (no number coercion)", () => {
+    const store = new StateStore(join(tmp, "state.db"));
+    const [fa, fb] = twoFiles(store);
+    const neg = -9223372036854775807n; // reads back as ...6000 if coerced to a double
+    const high = 9223372036854775806n;
+    storeWindows(store, fa, [
+      { hash: neg, startLine: 1, endLine: 9 },
+      { hash: high, startLine: 10, endLine: 19 },
+    ]);
+    storeWindows(store, fb, [
+      { hash: neg, startLine: 2, endLine: 9 },
+      { hash: high, startLine: 11, endLine: 19 },
+    ]);
+    // A near neighbour of each that must NOT merge into the same group.
+    storeWindows(store, makeThirdFile(store), [
+      { hash: neg + 1n, startLine: 1, endLine: 1 },
+      { hash: high - 1n, startLine: 1, endLine: 1 },
+    ]);
+
+    const hex = (h: bigint): string => BigInt.asUintN(64, h).toString(16).padStart(16, "0");
+    const groups = store.findDuplicateGroups();
+    expect(groups.map((g) => g.hash).sort()).toEqual([hex(neg), hex(high)].sort());
+    for (const g of groups) expect(g.members).toHaveLength(2);
+    store.close();
+  });
+
+  function makeThirdFile(store: StateStore): FileState {
+    const fc: FileState = {
+      ...fileState(makeProject()),
+      fileId: toFileId("f-c"),
+      relPath: "c.ts",
+    };
+    store.upsertFile(fc);
+    return fc;
+  }
+
+  it("replaceDuplicateWindows replaces a file's rows and writes the enrichment row with them", () => {
+    const store = new StateStore(join(tmp, "state.db"));
+    const [fa] = twoFiles(store);
+    storeWindows(store, fa, [
+      { hash: 1n, startLine: 1, endLine: 5 },
+      { hash: 2n, startLine: 2, endLine: 6 },
+      { hash: 3n, startLine: 3, endLine: 7 },
+    ]);
+    expect(windowCount(store, fa.fileId)).toBe(3);
+    expect(store.getFileEnrichment(fa.fileId, "duplicates")?.payloadJson).toBe(
+      JSON.stringify({ storedWindows: 3 }),
+    );
+
+    storeWindows(store, fa, [{ hash: 9n, startLine: 4, endLine: 8 }]);
+    expect(windowCount(store, fa.fileId)).toBe(1);
+    expect(store.getFileEnrichment(fa.fileId, "duplicates")?.payloadJson).toBe(
+      JSON.stringify({ storedWindows: 1 }),
+    );
+    store.close();
+  });
+
+  it("replaceDuplicateWindows rolls back the windows when the enrichment write fails", () => {
+    const store = new StateStore(join(tmp, "state.db"));
+    const [fa] = twoFiles(store);
+    storeWindows(store, fa, [{ hash: 1n, startLine: 1, endLine: 5 }]);
+    const bad = {
+      fileId: fa.fileId,
+      analyzer: "duplicates",
+      analyzerVersion: 3,
+      // NOT NULL column: forces the upsert, the last statement, to throw.
+      contentSha: null as unknown as string,
+      status: "complete" as const,
+    };
+    expect(() =>
+      store.replaceDuplicateWindows(bad, [{ hash: 2n, startLine: 1, endLine: 5 }]),
+    ).toThrow();
+    // Same transaction: the old row survives, the new one never landed.
+    const rows = rawDb(store).prepare("SELECT hash FROM duplicate_windows").all();
+    expect(rows.map((r) => Number(r["hash"]))).toEqual([1]);
+    store.close();
+  });
+
+  it("replaceDuplicateWindows is a no-op when the files row is gone", () => {
+    const store = new StateStore(join(tmp, "state.db"));
+    const ghost = { ...fileState(makeProject()), fileId: toFileId("f-ghost") };
+    store.upsertProject(makeProject());
+    storeWindows(store, ghost, [{ hash: 1n, startLine: 1, endLine: 5 }]);
+    expect(windowCount(store)).toBe(0);
+    expect(store.getFileEnrichment(ghost.fileId, "duplicates")).toBeNull();
+    store.close();
+  });
+
+  it("deleteFile cascades the file's windows away", () => {
+    const store = new StateStore(join(tmp, "state.db"));
+    const [fa, fb] = twoFiles(store);
+    storeWindows(store, fa, [{ hash: 1n, startLine: 1, endLine: 5 }]);
+    storeWindows(store, fb, [{ hash: 1n, startLine: 1, endLine: 5 }]);
+    store.deleteFile(fa.projectId, fa.relPath);
+    expect(windowCount(store, fa.fileId)).toBe(0);
+    expect(windowCount(store, fb.fileId)).toBe(1);
+    store.close();
+  });
+
+  it.each(["deleteProject", "purgeProjectContents"] as const)(
+    "%s cascades the project's windows away and no one else's",
+    (method) => {
+      const store = new StateStore(join(tmp, "state.db"));
+      const [fa, fb] = twoFiles(store);
+      const other: Project = Object.freeze({
+        id: projectId("proj02"),
+        name: "other",
+        root: join(tmp, "other"),
+      });
+      store.upsertProject(other);
+      const theirs = { ...fileState(other), fileId: toFileId("f-other") as FileId };
+      store.upsertFile(theirs);
+      for (const f of [fa, fb, theirs])
+        storeWindows(store, f, [{ hash: 1n, startLine: 1, endLine: 5 }]);
+
+      store[method](fa.projectId);
+
+      expect(windowCount(store, fa.fileId)).toBe(0);
+      expect(windowCount(store, fb.fileId)).toBe(0);
+      expect(windowCount(store, theirs.fileId)).toBe(1);
+      store.close();
+    },
+  );
+
+  it("deleteFileEnrichment(.., 'duplicates') drops the windows; other analyzers leave them", () => {
+    const store = new StateStore(join(tmp, "state.db"));
+    const [fa] = twoFiles(store);
+    storeWindows(store, fa, [{ hash: 1n, startLine: 1, endLine: 5 }]);
+    store.upsertFileEnrichment({
+      fileId: fa.fileId,
+      analyzer: "lizard",
+      analyzerVersion: 1,
+      contentSha: fa.contentSha,
+      status: "complete",
+      payloadJson: "{}",
+    });
+
+    store.deleteFileEnrichment(fa.fileId, "lizard");
+    expect(windowCount(store, fa.fileId)).toBe(1);
+
+    store.deleteFileEnrichment(fa.fileId, "duplicates");
+    expect(windowCount(store, fa.fileId)).toBe(0);
+    expect(store.getFileEnrichment(fa.fileId, "duplicates")).toBeNull();
+    store.close();
+  });
+
+  it("grouping queries use the table and its indexes, never json_each", () => {
+    const store = new StateStore(join(tmp, "state.db"));
+    twoFiles(store);
+    type Stmt = { source: string };
+    const prepare = (store as unknown as { prepare(name: string): Stmt }).prepare.bind(store);
+    const plan = (name: string, params: unknown[]): string => {
+      const sql = prepare(name).source;
+      expect(sql).not.toMatch(/json_each|payload_json/);
+      return rawDb(store)
+        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all(...params)
+        .map((r) => String(r["detail"]))
+        .join("\n");
+    };
+    const scoped = plan("find_duplicate_groups_in_project", ["proj01", 2]);
+    // `dw` is duplicate_windows' alias in the scoped query.
+    expect(scoped).toMatch(/SEARCH f USING (COVERING )?INDEX idx_files_project/);
+    expect(scoped).toMatch(/SEARCH dw USING (COVERING )?INDEX idx_duplicate_windows_file/);
+    expect(scoped).not.toMatch(/json_each/);
+    const all = plan("find_duplicate_groups_all", [2]);
+    expect(all).toMatch(/duplicate_windows/);
+    expect(all).not.toMatch(/json_each|file_enrichments/);
+    store.close();
+  });
+
+  it("v11 → v12 drops old duplicates payloads, keeps other analyzers, creates the table", async () => {
+    const dbPath = join(tmp, "state.db");
+    {
+      const store = new StateStore(dbPath);
+      const [fa] = twoFiles(store);
+      store.upsertFileEnrichment({
+        fileId: fa.fileId,
+        analyzer: "lizard",
+        analyzerVersion: 1,
+        contentSha: fa.contentSha,
+        status: "complete",
+        payloadJson: '{"functions":[]}',
+      });
+      store.close();
+    }
+    {
+      // Walk back to a v11 shape: no duplicate_windows, a stride-1 payload.
+      const Database = (await import("better-sqlite3")).default;
+      const raw = new Database(dbPath);
+      raw.exec("DROP TABLE duplicate_windows");
+      raw
+        .prepare(
+          "INSERT INTO file_enrichments (file_id, analyzer, analyzer_version, content_sha, status, payload_json) VALUES (?, 'duplicates', 2, 'deadbeef', 'complete', ?)",
+        )
+        .run(
+          "f-a",
+          JSON.stringify({
+            windows: [
+              { hash: "a".repeat(40), startLine: 1, endLine: 9, uniqueTokens: 20, length: 50 },
+            ],
+            windowSize: 50,
+            minUniqueTokens: 15,
+          }),
+        );
+      raw.exec("PRAGMA user_version = 11");
+      raw.close();
+    }
+    const store = new StateStore(dbPath);
+    const db = rawDb(store);
+    expect(db.prepare("PRAGMA user_version").get()?.["user_version"]).toBe(SCHEMA_VERSION);
+    expect(SCHEMA_VERSION).toBe(12);
+    expect(store.getFileEnrichment(toFileId("f-a"), "duplicates")).toBeNull();
+    expect(store.getFileEnrichment(toFileId("f-a"), "lizard")?.payloadJson).toBe(
+      '{"functions":[]}',
+    );
+    expect(
+      db.prepare("SELECT name FROM sqlite_master WHERE name = 'duplicate_windows'").all(),
+    ).toHaveLength(1);
+    store.close();
+
+    // Walking user_version back to 11 again replays schema_v12 harmlessly.
+    {
+      const Database = (await import("better-sqlite3")).default;
+      const raw = new Database(dbPath);
+      raw.exec("PRAGMA user_version = 11");
+      raw.close();
+    }
+    expect(() => new StateStore(dbPath).close()).not.toThrow();
   });
 });
 

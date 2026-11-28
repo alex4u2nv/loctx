@@ -193,3 +193,18 @@ describe("summarizeLegacyProjectConfig", () => {
     expect(summary[0]).toMatch(/unparseable/);
   });
 });
+
+describe("analyzers.duplicates.winnow (#586)", () => {
+  it("defaults to 25", () => {
+    const config = loadConfig({ configPath });
+    expect(config.analyzers.duplicates.winnow).toBe(25);
+    expect(config.sources["analyzers.duplicates.winnow"]).toBe("default");
+  });
+
+  it("reads a yaml override", () => {
+    writeFileSync(configPath, "analyzers:\n  duplicates:\n    winnow: 1\n", "utf-8");
+    const config = loadConfig({ configPath });
+    expect(config.analyzers.duplicates.winnow).toBe(1);
+    expect(config.sources["analyzers.duplicates.winnow"]).toBe("global");
+  });
+});

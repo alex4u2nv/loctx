@@ -91,6 +91,19 @@ export interface DuplicateGroup {
 }
 
 /**
+ * One winnowed duplicate window as stored in `duplicate_windows` (#586).
+ * `hash` is the first 8 bytes of the window's SHA-1 as a signed 64-bit
+ * integer; it stays a bigint end to end because a JS number would drop
+ * the low bits. Structurally matches the analyzer's `DuplicateWindow`
+ * (storage does not import from analyzers/).
+ */
+export interface DuplicateWindowRow {
+  readonly hash: bigint;
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+/**
  * Persisted result from a background analyzer (#61, #62). One row per
  * (file_id, analyzer). `payloadJson` carries the analyzer-specific
  * findings; the schema is the analyzer's contract, not loctx's.
