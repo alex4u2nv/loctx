@@ -97,6 +97,42 @@ describe("WatcherService lifecycle (#162)", () => {
     expect(stub.events.length).toBe(before);
   });
 
+  it("builds the project filter once and hands it to indexFile (#584)", async () => {
+    const project = makeProject();
+    const filter = {
+      shouldIndex: () => ({ shouldIndex: true, reason: "ok", detail: "" }),
+      rules: { ignoredDirs: new Set<string>() },
+    };
+    let filterBuilds = 0;
+    const received: unknown[] = [];
+    const indexer = {
+      indexFile: async (_p: Project, absPath: string, options?: { filter?: unknown }) => {
+        received.push(options?.filter);
+        return { kind: "indexed" as const, relPath: absPath, chunks: 1 };
+      },
+      deleteFile: async () => undefined,
+      reevaluateFilter: async () => ({ checked: 0, pruned: 0, prunedRelPaths: [] }),
+      filterFactory: () => {
+        filterBuilds += 1;
+        return filter;
+      },
+    } as unknown as ProjectIndexer;
+    const w = new WatcherService(project, indexer, { debounceMs: 30 });
+    await w.start();
+    try {
+      for (const name of ["a.ts", "b.ts", "c.ts"]) {
+        writeFileSync(join(projectRoot, "src", name), "export const x = 1;\n");
+      }
+      await waitFor(() => received.length >= 3);
+      // Every dispatch reuses the watcher's cached filter instead of
+      // letting indexFile rebuild one (ignore-file reads + tree walk).
+      expect(received.every((f) => f === filter)).toBe(true);
+      expect(filterBuilds).toBe(1);
+    } finally {
+      await w.stop();
+    }
+  });
+
   it("start() is idempotent — calling twice does not double-subscribe", async () => {
     const project = makeProject();
     const stub = stubIndexer();

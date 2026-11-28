@@ -52,14 +52,37 @@ export type AfterFileIndexed = (event: {
   readonly contentSha: string;
 }) => void;
 
+/**
+ * Hook fired after a file's rows are removed from both stores. Lets the
+ * runtime drop per-file in-memory state keyed on the fileId (the
+ * analyzer queue's dedupe records, #583).
+ */
+export type AfterFileDeleted = (event: {
+  readonly project: Project;
+  readonly fileId: FileId;
+  readonly relPath: string;
+}) => void;
+
 export interface IndexerOptions {
   readonly chunkerFn?: ChunkerFn;
   readonly afterFileIndexed?: AfterFileIndexed;
+  readonly afterFileDeleted?: AfterFileDeleted;
 }
+
+/** Size + mtime captured before a file is read; what the file row stores. */
+interface FileStat {
+  readonly size: number;
+  /** Seconds since epoch, fractional — `mtimeMs / 1000`. */
+  readonly mtime: number;
+}
+
+/** Slack for comparing an mtime that round-tripped through SQLite REAL. */
+const MTIME_EPSILON_SECONDS = 1e-6;
 
 export class ProjectIndexer {
   private readonly chunkerFn: ChunkerFn;
   private readonly afterFileIndexed: AfterFileIndexed;
+  private readonly afterFileDeleted: AfterFileDeleted;
   /**
    * Per-fileId mutex covering the whole persist() sequence (SQLite +
    * LanceDB writes). Two concurrent persists for the same file — typical
@@ -79,6 +102,7 @@ export class ProjectIndexer {
   ) {
     this.chunkerFn = options.chunkerFn ?? chunkFile;
     this.afterFileIndexed = options.afterFileIndexed ?? (() => undefined);
+    this.afterFileDeleted = options.afterFileDeleted ?? (() => undefined);
   }
 
   // ---- public --------------------------------------------------------
@@ -96,6 +120,8 @@ export class ProjectIndexer {
        * (e.g. SSE forwarders) should debounce themselves.
        */
       onProgress?: (event: { readonly indexed: number; readonly total: number }) => void;
+      /** Forwarded to every {@link indexFile} call; see its `trustStat`. */
+      trustStat?: boolean;
     } = {},
   ): Promise<IndexSummary> {
     // Indexing implies activation: if the caller is invoking indexProject,
@@ -135,7 +161,10 @@ export class ProjectIndexer {
       paths,
       concurrency,
       async (absPath) => {
-        const result = await this.indexFile(project, absPath, { filter });
+        const result = await this.indexFile(project, absPath, {
+          filter,
+          ...(options.trustStat === true ? { trustStat: true } : {}),
+        });
         completed += 1;
         onProgress?.({ indexed: completed, total: paths.length });
         return result;
@@ -165,7 +194,21 @@ export class ProjectIndexer {
   async indexFile(
     project: Project,
     absPath: string,
-    options: { filter?: ProjectFilter } = {},
+    options: {
+      filter?: ProjectFilter;
+      /**
+       * Skip a file whose size and mtime match its file row without
+       * reading it (#585). Hashing every file on every periodic pass
+       * meant an idle daemon re-read the whole workspace every
+       * `reconciliation.interval_seconds`. A same-size edit that also
+       * preserves mtime is invisible to this check, so callers must
+       * still run an untrusted (hashing) pass periodically — the
+       * daemon does so at startup and every
+       * `reconciliation.verify_interval_hours`. Off by default: watcher
+       * events and explicit index commands always hash.
+       */
+      trustStat?: boolean;
+    } = {},
   ): Promise<FileIndexResult> {
     const rel = relative(resolve(project.root), resolve(absPath));
     if (rel.startsWith("..")) {
@@ -179,8 +222,21 @@ export class ProjectIndexer {
       return { kind: "skipped", relPath, reason: decision.reason };
     }
 
+    const identityStr = identityToString(this.embeddings.identity);
+
+    // Stat BEFORE reading: if the file changes between this stat and the
+    // read below, the row keeps the older mtime and the next pass sees a
+    // mismatch and re-hashes. Stat-after-read (the previous order) could
+    // stamp a newer mtime onto older content, which trustStat would then
+    // believe.
+    let stat: FileStat;
     let contentBytes: Buffer;
     try {
+      const s = statSync(absPath);
+      stat = { size: s.size, mtime: s.mtimeMs / 1000 };
+      if (options.trustStat === true && this.isStatUnchanged(project, relPath, stat, identityStr)) {
+        return { kind: "skipped", relPath, reason: "unchanged" };
+      }
       contentBytes = readFileSync(absPath);
     } catch (err) {
       const message = `read-error: ${(err as Error).message}`;
@@ -200,7 +256,6 @@ export class ProjectIndexer {
     }
 
     const contentSha = createHash("sha256").update(contentBytes).digest("hex");
-    const identityStr = identityToString(this.embeddings.identity);
 
     if (this.isUnchanged(project, relPath, contentSha, identityStr)) {
       return { kind: "skipped", relPath, reason: "unchanged" };
@@ -211,13 +266,18 @@ export class ProjectIndexer {
       return { kind: "skipped", relPath, reason: "empty" };
     }
 
-    await this.persist(project, relPath, chunks, contentSha, identityStr, absPath);
+    await this.persist(project, relPath, chunks, contentSha, identityStr, absPath, stat);
     return { kind: "indexed", relPath, chunks: chunks.length };
   }
 
   async deleteFile(project: Project, relPath: string): Promise<void> {
     await this.vectors.deleteFileChunks(project.id, relPath);
     this.state.deleteFile(project.id, relPath);
+    try {
+      this.afterFileDeleted({ project, fileId: fileIdFor(project, relPath), relPath });
+    } catch (err) {
+      console.error(`[indexer] afterFileDeleted hook threw: ${(err as Error).message}`);
+    }
   }
 
   /**
@@ -303,6 +363,29 @@ export class ProjectIndexer {
     );
   }
 
+  /**
+   * Stat-only variant of {@link isUnchanged} for `trustStat` passes
+   * (#585). Same row conditions — present, no recorded error, same
+   * embedding identity — but compares size + mtime instead of content.
+   * A sha-less row (a recorded read error on a never-indexed file) never
+   * matches because its `error` is set.
+   */
+  private isStatUnchanged(
+    project: Project,
+    relPath: string,
+    stat: FileStat,
+    identityStr: string,
+  ): boolean {
+    const existing = this.state.getFile(project.id, relPath);
+    return (
+      existing !== null &&
+      existing.error === null &&
+      existing.embeddingIdentity === identityStr &&
+      existing.size === stat.size &&
+      Math.abs(existing.mtime - stat.mtime) < MTIME_EPSILON_SECONDS
+    );
+  }
+
   private async persist(
     project: Project,
     relPath: string,
@@ -310,6 +393,7 @@ export class ProjectIndexer {
     contentSha: string,
     identityStr: string,
     absPath: string,
+    stat: FileStat,
   ): Promise<void> {
     const fileId = fileIdFor(project, relPath);
     // Embedding work happens outside the mutex — it's CPU/GPU-bound and
@@ -362,13 +446,12 @@ export class ProjectIndexer {
       };
     });
 
-    const stat = statSync(absPath);
     const fileState: FileState = {
       fileId,
       projectId: project.id,
       relPath,
       size: stat.size,
-      mtime: stat.mtimeMs / 1000,
+      mtime: stat.mtime,
       contentSha,
       indexedAt: new Date().toISOString(),
       embeddingIdentity: identityStr,

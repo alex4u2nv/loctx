@@ -1,3 +1,4 @@
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -1481,5 +1482,120 @@ describe("StateStore usage_stats (value-served accounting)", () => {
     store.clearUsageStats();
     expect(store.readUsageStats()).toHaveLength(0);
     store.close();
+  });
+
+  // ---- footprint (#582, #583) -------------------------------------------
+
+  function enrich(store: StateStore, fileId: FileId, payloadJson = "{}"): void {
+    store.upsertFileEnrichment({
+      fileId,
+      analyzer: "duplicates",
+      analyzerVersion: 1,
+      contentSha: "deadbeef",
+      status: "complete",
+      payloadJson,
+    });
+  }
+
+  function enrichmentCount(store: StateStore): number {
+    type Db = { prepare(sql: string): { get(): { n: number } } };
+    const db = (store as unknown as { db: Db })["db"];
+    return db.prepare("SELECT COUNT(*) AS n FROM file_enrichments").get().n;
+  }
+
+  it("deleteFile removes the file's enrichment rows (#583)", () => {
+    const project = makeProject();
+    const store = new StateStore(join(tmp, "state.db"));
+    store.upsertProject(project);
+    const fs = fileState(project);
+    store.upsertFile(fs);
+    enrich(store, fs.fileId);
+    expect(enrichmentCount(store)).toBe(1);
+
+    store.deleteFile(project.id, fs.relPath);
+
+    expect(enrichmentCount(store)).toBe(0);
+    store.close();
+  });
+
+  it.each(["deleteProject", "purgeProjectContents"] as const)(
+    "%s removes the project's enrichment rows and no one else's (#583)",
+    (method) => {
+      const project = makeProject();
+      const other: Project = Object.freeze({
+        id: projectId("proj02"),
+        name: "other",
+        root: join(tmp, "other"),
+      });
+      const store = new StateStore(join(tmp, "state.db"));
+      store.upsertProject(project);
+      store.upsertProject(other);
+      const mine = fileState(project);
+      const theirs = { ...fileState(other), fileId: toFileId("file-other") as FileId };
+      store.upsertFile(mine);
+      store.upsertFile(theirs);
+      enrich(store, mine.fileId);
+      enrich(store, theirs.fileId);
+
+      store[method](project.id);
+
+      expect(enrichmentCount(store)).toBe(1);
+      expect(store.getFileEnrichment(theirs.fileId, "duplicates")).not.toBeNull();
+      store.close();
+    },
+  );
+
+  it("maintain() sweeps enrichment rows whose file is gone (#583)", () => {
+    const project = makeProject();
+    const store = new StateStore(join(tmp, "state.db"));
+    store.upsertProject(project);
+    const fs = fileState(project);
+    store.upsertFile(fs);
+    enrich(store, fs.fileId);
+    // An orphan as left behind by pre-#583 deletes: no files row at all.
+    enrich(store, toFileId("file-long-gone") as FileId);
+
+    const result = store.maintain();
+
+    expect(result.orphanEnrichments).toBe(1);
+    expect(enrichmentCount(store)).toBe(1);
+    store.close();
+  });
+
+  it("maintain() vacuums once enough of the file is free pages (#582)", () => {
+    const project = makeProject();
+    const store = new StateStore(join(tmp, "state.db"));
+    store.upsertProject(project);
+    const fs = fileState(project);
+    store.upsertFile(fs);
+    // ~4 MB of payload, then delete it: the pages go to the freelist and
+    // the file keeps its size until a VACUUM.
+    const big = JSON.stringify({ pad: "x".repeat(4 * 1024 * 1024) });
+    enrich(store, fs.fileId, big);
+    store.deleteFile(project.id, fs.relPath);
+
+    const result = store.maintain();
+
+    expect(result.vacuumed).toBe(true);
+    expect(result.afterBytes).toBeLessThan(result.beforeBytes - 3 * 1024 * 1024);
+    // A second pass has nothing to reclaim and must not rewrite the file.
+    expect(store.maintain().vacuumed).toBe(false);
+    store.close();
+  });
+
+  it("caps the WAL and truncates it on close (#582)", () => {
+    const dbPath = join(tmp, "state.db");
+    const store = new StateStore(dbPath);
+    type Db = { pragma(sql: string, opts: { simple: true }): unknown };
+    const db = (store as unknown as { db: Db })["db"];
+    expect(db.pragma("journal_size_limit", { simple: true })).toBe(64 * 1024 * 1024);
+    // synchronous: 1 = NORMAL
+    expect(db.pragma("synchronous", { simple: true })).toBe(1);
+
+    store.upsertProject(makeProject());
+    store.close();
+
+    // Last connection closed after a truncating checkpoint: no WAL bytes left.
+    expect(existsSync(`${dbPath}-wal`) ? statSync(`${dbPath}-wal`).size : 0).toBe(0);
   });
 });

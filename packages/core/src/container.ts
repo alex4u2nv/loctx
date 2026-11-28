@@ -119,9 +119,11 @@ export interface Runtime {
    */
   readonly backfillAnalyzers: (targets?: ReadonlyArray<string>) => Promise<{ enqueued: number }>;
   /**
-   * Compact the vector store — merge Lance fragments + prune old version
-   * history that's never reclaimed otherwise (#index-size). Returns the
-   * on-disk vector-dir size before/after so the caller can report what was
+   * Reclaim disk: compact the vector store — merge Lance fragments + prune
+   * old version history that's never reclaimed otherwise (#index-size) —
+   * then run `StateStore.maintain()` (orphan sweep, gated VACUUM, WAL
+   * truncate; #582). Returns the combined on-disk size (vector dir +
+   * SQLite file + WAL) before/after so the caller can report what was
    * freed.
    */
   readonly compactVectors: () => Promise<{ beforeBytes: number; afterBytes: number }>;
@@ -644,6 +646,13 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
         (name, fileId) => state.deleteFileEnrichment(fileId, name),
       );
     },
+    // The state store drops a deleted file's enrichment rows (#583), so
+    // the queue's in-memory dedupe must forget them too: otherwise a file
+    // that comes back with identical content (branch switch and back)
+    // would be skipped as "already analyzed" until the next restart.
+    afterFileDeleted: ({ fileId }) => {
+      for (const analyzer of ANALYZERS) enrichments.invalidate(`${analyzer.name}:${fileId}`);
+    },
   });
   const reconciler = new Reconciler(state, indexer);
   const searcher = new WorkspaceSearcher(vectors, embeddings, discovery, state, config.retrieval);
@@ -735,9 +744,21 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
       maintenance.running = true;
       maintenance.startedAt = new Date().toISOString();
       try {
-        const beforeBytes = dirSizeBytes(config.paths.vectorDir);
+        const vectorsBefore = dirSizeBytes(config.paths.vectorDir);
         await vectors.compact();
-        const afterBytes = dirSizeBytes(config.paths.vectorDir);
+        const vectorsAfter = dirSizeBytes(config.paths.vectorDir);
+        // Same pass reclaims SQLite (#582, #583): orphan sweep, gated
+        // VACUUM, WAL truncate. Reported together so every caller (the
+        // timer, the admin button, MCP) shows total bytes freed.
+        const sqlite = state.maintain();
+        if (sqlite.vacuumed || sqlite.orphanEnrichments > 0) {
+          console.error(
+            `[loctx compact] sqlite: vacuumed=${sqlite.vacuumed}, ` +
+              `orphan enrichments removed=${sqlite.orphanEnrichments}`,
+          );
+        }
+        const beforeBytes = vectorsBefore + sqlite.beforeBytes;
+        const afterBytes = vectorsAfter + sqlite.afterBytes;
         maintenance.lastRunAt = new Date().toISOString();
         maintenance.lastFreedBytes = Math.max(0, beforeBytes - afterBytes);
         return { beforeBytes, afterBytes };

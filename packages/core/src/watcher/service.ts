@@ -340,7 +340,10 @@ export class WatcherService {
       if (event === "unlink") {
         await this.indexer.deleteFile(this.project, relPath);
       } else {
-        await this.indexer.indexFile(this.project, absPath);
+        // Hand over the cached filter (#584). Without it indexFile
+        // rebuilds one per event — re-reading every ignore file and
+        // re-walking the tree for nested ones.
+        await this.indexer.indexFile(this.project, absPath, { filter: this.currentFilter() });
       }
       watcherBus.publish({
         type: "fs",

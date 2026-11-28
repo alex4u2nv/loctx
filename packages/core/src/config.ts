@@ -240,10 +240,15 @@ export interface RulePackAnalyzerConfig {
  *
  *   - `runOnStart`        run a full pass once after watcher startup. Default true.
  *   - `intervalSeconds`   periodic scan cadence. 0 disables. Default 600 (10 min).
+ *   - `verifyIntervalHours`  how often a periodic pass re-hashes file
+ *                         contents instead of trusting size + mtime
+ *                         (#585). 0 hashes on every pass (the pre-#585
+ *                         behavior). Default 24.
  */
 export interface ReconciliationConfig {
   readonly runOnStart: boolean;
   readonly intervalSeconds: number;
+  readonly verifyIntervalHours: number;
 }
 
 /**
@@ -359,6 +364,7 @@ const DEFAULT_DISCOVERY: DiscoveryConfig = Object.freeze({
 const DEFAULT_RECONCILIATION: ReconciliationConfig = Object.freeze({
   runOnStart: true,
   intervalSeconds: 600,
+  verifyIntervalHours: 24,
 });
 
 const DEFAULT_MAINTENANCE: MaintenanceConfig = Object.freeze({
@@ -682,6 +688,12 @@ function mergeReconciliation(
       "interval_seconds",
       INT_NON_NEG,
       DEFAULT_RECONCILIATION.intervalSeconds,
+    ),
+    verifyIntervalHours: pick(
+      "reconciliation.verifyIntervalHours",
+      "verify_interval_hours",
+      INT_NON_NEG,
+      DEFAULT_RECONCILIATION.verifyIntervalHours,
     ),
   });
 }

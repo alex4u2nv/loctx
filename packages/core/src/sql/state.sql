@@ -266,6 +266,17 @@ PRAGMA foreign_keys = ON;
 -- :name pragma_journal_wal
 PRAGMA journal_mode = WAL;
 
+-- :name pragma_journal_size_limit
+-- Cap the WAL file at 64 MB after each checkpoint (#582). Without a limit
+-- the WAL keeps its high-water size forever (252 MB observed).
+PRAGMA journal_size_limit = 67108864;
+
+-- :name pragma_synchronous_normal
+-- NORMAL is the recommended pairing with WAL: a power loss can drop the
+-- most recent transactions but cannot corrupt the database, and every
+-- row here is re-derivable from disk by the reconciler.
+PRAGMA synchronous = NORMAL;
+
 -- :name pragma_get_user_version
 PRAGMA user_version;
 
@@ -526,6 +537,18 @@ DELETE FROM file_enrichments WHERE file_id = ? AND analyzer = ?;
 
 -- :name delete_file_enrichments_for_file
 DELETE FROM file_enrichments WHERE file_id = ?;
+
+-- :name delete_file_enrichments_for_project
+-- Must run BEFORE delete_files_for_project: it finds the project's
+-- enrichments through the files rows (#583).
+DELETE FROM file_enrichments
+WHERE file_id IN (SELECT file_id FROM files WHERE project_id = ?);
+
+-- :name delete_orphan_file_enrichments
+-- Self-heal for installs that predate #583, where file/project deletes
+-- left enrichment rows behind. Run from StateStore.maintain().
+DELETE FROM file_enrichments
+WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.file_id = file_enrichments.file_id);
 
 -- :name insert_symbol_ref
 INSERT INTO symbol_refs (symbol, project_id, file_id, chunk_id, line, kind)

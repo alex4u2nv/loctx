@@ -276,6 +276,37 @@ describe("quality analyzer end-to-end (#522)", () => {
     }
   });
 
+  it("re-analyzes a file that is deleted and comes back with identical content (#583)", async () => {
+    const projectRoot = join(tmp, "demo");
+    const relPath = join("src", "big.ts");
+    writeDemoProject(projectRoot, relPath, godFileContent());
+
+    const config = makeTestConfig(projectRoot, join(tmp, "data"), {
+      analyzers: qualityOnlyAnalyzers({ godFileNloc: 50, godFileExports: 3 }),
+    });
+    const runtime = await buildRuntime(config);
+    try {
+      const project = Object.freeze({ id: projectId("demo-1"), name: "demo", root: projectRoot });
+      await runtime.indexer.indexProject(project);
+      await runtime.enrichments.drainAll();
+      const file = runtime.state.getFile(project.id, "src/big.ts");
+      if (file === null) throw new Error("src/big.ts was not indexed");
+      expect(runtime.state.getFileEnrichment(file.fileId, "quality")?.status).toBe("complete");
+
+      // Deleting the file drops its enrichment rows with it...
+      await runtime.indexer.deleteFile(project, "src/big.ts");
+      expect(runtime.state.getFileEnrichment(file.fileId, "quality")).toBeNull();
+
+      // ...so when the same content returns (branch switch and back) the
+      // queue must not dedupe it away as "already analyzed".
+      await runtime.indexer.indexProject(project);
+      await runtime.enrichments.drainAll();
+      expect(runtime.state.getFileEnrichment(file.fileId, "quality")?.status).toBe("complete");
+    } finally {
+      await runtime.close();
+    }
+  });
+
   it("backfills quality for files indexed before the analyzer was enabled", async () => {
     const projectRoot = join(tmp, "demo");
     const dataDir = join(tmp, "data");
