@@ -100,6 +100,15 @@
 
 ### Fixed
 
+- ast-grep no longer marks a file failed when it has an error-severity
+  match (#591). ast-grep exits 1 in that case while still printing the
+  full JSON result; loctx now stores those findings as a complete row.
+  Exit 1 counts as success only when stdout is a valid match list with
+  at least one error-level match; any other exit code, or empty or
+  non-JSON output, still fails. Rows that failed this way are retried
+  by the next startup backfill, which re-runs every file without a
+  `complete` row. ast-grep findings are now sorted by line and rule,
+  because the tool's own match order changes from run to run.
 - SQLite WAL growth (#582): the WAL is capped at 64 MB and truncated on
   clean shutdown; it previously kept its high-water size indefinitely.
 - Deleting a file or project now removes its analyzer enrichment rows

@@ -67,12 +67,9 @@ function recording(tool: RecordedTool, target: string): string | null {
 /**
  * Fake tools: a multi-target run answers with what the real tool does,
  * the per-target outputs merged into one stdout (lizard rows
- * concatenated, semgrep `results` and ast-grep matches joined). Every
- * launch exits 0; the real ast-grep exits 1 on an error-level match
- * (see analyzer_batch_real_tools.test.ts), which only routes that batch
- * through the per-file fallback.
+ * concatenated, semgrep `results` and ast-grep matches joined).
  */
-fake.answer = (command, args) => {
+fake.answer = (command, args): string => {
   const targets = targetsOf(args);
   if (command === LIZARD) {
     return targets.map((t) => fake.lizardRows?.(t) ?? recording("lizard", t) ?? "").join("");
@@ -85,12 +82,22 @@ fake.answer = (command, args) => {
     return JSON.stringify({ version: "1.167.0", results, errors: [] });
   }
   if (command === AST_GREP) {
-    return JSON.stringify(
-      targets.flatMap((t) => {
-        const rec = recording("astgrep", t);
-        return rec === null ? [] : (JSON.parse(rec) as unknown[]);
-      }),
-    );
+    const matches = targets.flatMap((t) => {
+      const rec = recording("astgrep", t);
+      return rec === null ? [] : (JSON.parse(rec) as Array<{ severity?: string }>);
+    });
+    const stdout = JSON.stringify(matches);
+    // Like the real binary: exit 1, full JSON on stdout, when any match
+    // is error-level (`with space.ts` has one).
+    if (matches.some((m) => m.severity === "error")) {
+      throw Object.assign(new Error("Command failed with exit code 1"), {
+        code: 1,
+        signal: null,
+        stdout,
+        stderr: "Error: 1 error(s) found in code.",
+      });
+    }
+    return stdout;
   }
   throw new Error(`unexpected command ${command}`);
 };
@@ -257,6 +264,12 @@ describe("analyzer batching end-to-end (#591)", () => {
     expect(single.rows.join("\n")).toContain("loctx-no-debugger-ts");
     expect(single.rows.join("\n")).toContain('"name":"classify"');
     expect(single.rows.every((r) => r.includes(" complete "))).toBe(true);
+    // `with space.ts` has an error-level ast-grep match, so its runs exit
+    // 1: the row is still complete with the finding, and the batch did
+    // not fall back per file (one ast-grep launch below).
+    const spaceRow = batched.rows.find((r) => r.startsWith("src/with space.ts ast-grep "));
+    expect(spaceRow).toContain(" complete ");
+    expect(spaceRow).toContain('"severity":"error"');
     // batch_size 1 is one process per file (R10); 50 is one per tool.
     for (const [, command] of EXTERNAL) {
       expect(single.launches.get(command)).toBe(relPaths.length);

@@ -11,7 +11,7 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { parseAstGrepJson, runAstGrepBatch } from "../../src/analyzers/ast-grep.js";
+import { parseAstGrepJson, runAstGrep, runAstGrepBatch } from "../../src/analyzers/ast-grep.js";
 import { parseLizardCsv, runLizardBatch } from "../../src/analyzers/lizard.js";
 import type { BatchOutcome } from "../../src/analyzers/queue.js";
 import { parseSemgrepJson, runSemgrepBatch } from "../../src/analyzers/semgrep.js";
@@ -65,9 +65,14 @@ function stdoutOf(tool: RecordedTool): void {
   proc.respond = async () => ({ stdout: out, stderr: "" });
 }
 
-function exitWith(code: number): void {
+function exitWith(code: number, stdout = "", signal: string | null = null): void {
   proc.respond = async () => {
-    throw Object.assign(new Error(`Command failed with exit code ${code}`), { code });
+    throw Object.assign(new Error(`Command failed with exit code ${code}`), {
+      code,
+      signal,
+      stdout,
+      stderr: "",
+    });
   };
 }
 
@@ -233,5 +238,50 @@ describe("runAstGrepBatch", () => {
     const out = await runAstGrepBatch([join(root, "src", "alpha.ts")], AST_GREP_OPTS);
     expect(out.size).toBe(1);
     expect(console.error).toHaveBeenCalledTimes(1);
+  });
+
+  describe("exit 1 with error-level matches (ast-grep's 'found error level diagnostics')", () => {
+    // Recorded: `with space.ts` trips the bundled error-severity
+    // no-focused-test rule, so the real ast-grep exited 1 for both the
+    // single-file run and the batch run, with full JSON on stdout.
+    const spaceStdout = () => relocated(recordedSingle("astgrep", "with space.ts"));
+
+    it("the single-file runner reads it as a successful scan", async () => {
+      exitWith(1, spaceStdout());
+      const space = targets[1] ?? "";
+      const out = await runAstGrep(space, AST_GREP_OPTS);
+      expect(JSON.stringify(out)).toBe(JSON.stringify(parseAstGrepJson(spaceStdout(), 50)));
+      expect(out.findings.map((f) => f.severity).sort()).toEqual(["error", "warning"]);
+    });
+
+    it("the batch runner reads it as success for every file", async () => {
+      exitWith(1, relocated(recordedBatch("astgrep")));
+      const out = await runAstGrepBatch(targets, AST_GREP_OPTS);
+      expect(proc.calls).toHaveLength(1);
+      expect([...out.values()].every((o) => o.ok)).toBe(true);
+      FIXTURE_FILES.forEach((name, i) => {
+        const single = parseAstGrepJson(relocated(recordedSingle("astgrep", name)), 50);
+        expect(JSON.stringify(okPayload(out.get(targets[i] ?? "")))).toBe(JSON.stringify(single));
+      });
+    });
+
+    it.each([
+      ["exit 1 with empty stdout", 1, "", null],
+      ["exit 1 with non-JSON stdout", 1, "Error: Cannot parse rule", null],
+      ["exit 1 with only warning-level matches", 1, "WARNINGS", null],
+      ["exit 1 from a killed process", 1, "SPACE", "SIGTERM"],
+      ["another exit code (8: unparseable rule)", 8, "SPACE", null],
+      ["another exit code (6: unreadable config)", 6, "", null],
+    ])("%s still fails", async (_label, code, stdout, signal) => {
+      const body =
+        stdout === "SPACE"
+          ? spaceStdout()
+          : stdout === "WARNINGS"
+            ? relocated(recordedSingle("astgrep", "alpha.ts"))
+            : stdout;
+      exitWith(code, body, signal);
+      await expect(runAstGrep(targets[0] ?? "", AST_GREP_OPTS)).rejects.toThrow(/exit code/);
+      await expect(runAstGrepBatch(targets, AST_GREP_OPTS)).rejects.toThrow(/exit code/);
+    });
   });
 });

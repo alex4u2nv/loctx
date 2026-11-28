@@ -27,6 +27,14 @@
  *
  * Lines in ast-grep are 0-indexed; we convert to 1-indexed to match
  * the rest of the codebase.
+ *
+ * Exit codes
+ * ----------
+ * ast-grep 0.43 exits 1 when the scan succeeded but reported an
+ * error-severity match ("Scan succeeded and found error level
+ * diagnostics"), with the full JSON result on stdout. That is a
+ * successful scan, not a failure (#591). Real failures use other codes
+ * with empty stdout (6: unreadable config, 8: unparseable rule).
  */
 
 import { createHash } from "node:crypto";
@@ -125,24 +133,20 @@ export async function runAstGrep(
   // `signal` flows from the queue's per-task abort; aborting kills the
   // ast-grep subprocess so a timeout reliably reclaims resources
   // (#197).
-  const { stdout } = await execFileBackground(
-    opts.command,
-    astGrepArgs(opts.ruleDirs, [filePath]),
-    {
-      timeout: opts.timeoutMs ?? 30_000,
-      maxBuffer: 16 * 1024 * 1024,
-      ...(signal !== undefined ? { signal } : {}),
-    },
-  );
+  const stdout = await execAstGrep(opts.command, astGrepArgs(opts.ruleDirs, [filePath]), {
+    timeout: opts.timeoutMs ?? 30_000,
+    maxBuffer: 16 * 1024 * 1024,
+    ...(signal !== undefined ? { signal } : {}),
+  });
   return parseAstGrepJson(stdout, opts.maxFindingsPerFile);
 }
 
 /**
  * Run ast-grep once over many files (#591). ast-grep reports a missing
  * target on stderr, scans the rest and exits 0, the same as a per-file
- * run of a missing file (empty, complete). A non-zero exit or
- * unparseable stdout rejects, which sends the batch to the queue's
- * per-file fallback. The findings cap applies per file after the split.
+ * run of a missing file (empty, complete). A failed run or unparseable
+ * stdout rejects, which sends the batch to the queue's per-file
+ * fallback. The findings cap applies per file after the split.
  */
 export async function runAstGrepBatch(
   files: ReadonlyArray<string>,
@@ -154,7 +158,7 @@ export async function runAstGrepBatch(
       files.map((f): [string, BatchOutcome] => [f, { ok: true, payload: emptyAstGrepResult() }]),
     );
   }
-  const { stdout } = await execFileBackground(opts.command, astGrepArgs(opts.ruleDirs, files), {
+  const stdout = await execAstGrep(opts.command, astGrepArgs(opts.ruleDirs, files), {
     timeout: opts.timeoutMs,
     maxBuffer: BATCH_MAX_BUFFER,
     ...(signal !== undefined ? { signal } : {}),
@@ -168,6 +172,44 @@ export async function runAstGrepBatch(
       { ok: true, payload: parseAstGrepMatches(grouped.get(f) ?? [], opts.maxFindingsPerFile) },
     ]),
   );
+}
+
+/**
+ * Spawn ast-grep and return its stdout. Exit 1 counts as success only
+ * when stdout is a parseable match list holding at least one
+ * error-severity match: that is ast-grep's "found error level
+ * diagnostics" result. Every other failure rethrows.
+ */
+async function execAstGrep(
+  command: string,
+  args: ReadonlyArray<string>,
+  options: Parameters<typeof execFileBackground>[2],
+): Promise<string> {
+  try {
+    return (await execFileBackground(command, args, options)).stdout;
+  } catch (err) {
+    const stdout = errorLevelResult(err);
+    if (stdout === null) throw err;
+    return stdout;
+  }
+}
+
+/** The stdout of an exit-1 run that reported error-level matches, else null. */
+function errorLevelResult(err: unknown): string | null {
+  const e = (err ?? {}) as { code?: unknown; signal?: unknown; stdout?: unknown };
+  if (e.code !== 1 || (e.signal !== undefined && e.signal !== null)) return null;
+  if (typeof e.stdout !== "string") return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(e.stdout);
+  } catch {
+    return null;
+  }
+  const isList =
+    Array.isArray(parsed) || Array.isArray((parsed as { matches?: unknown } | null)?.matches);
+  if (!isList) return null;
+  const hasError = astGrepMatches(parsed).some((m) => normalizeSeverity(m.severity) === "error");
+  return hasError ? e.stdout : null;
 }
 
 export interface AstGrepMatch {
@@ -232,11 +274,30 @@ export function parseAstGrepMatches(
       }),
     );
   }
+  // ast-grep scans rules in parallel and its match order varies from run
+  // to run, even for one file. Sort before capping so a file's payload
+  // (and which findings survive the cap) is the same on every run, and
+  // the same whether it came from a single-file or a batch run (#591).
+  out.sort(compareFindings);
   return Object.freeze({
     analyzer: "ast-grep",
     toolVersion: "",
     findings: Object.freeze(capFindings(out, cap)),
   });
+}
+
+function compareFindings(a: RulePackFinding, b: RulePackFinding): number {
+  return (
+    a.lineFrom - b.lineFrom ||
+    a.lineTo - b.lineTo ||
+    compareText(a.ruleId, b.ruleId) ||
+    compareText(a.message, b.message)
+  );
+}
+
+/** Code-unit order: unlike localeCompare, the same on every machine. */
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function readLine(node: unknown): number | null {
