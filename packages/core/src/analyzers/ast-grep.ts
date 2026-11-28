@@ -35,6 +35,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileBackground } from "../proc.js";
+import { BATCH_MAX_BUFFER, groupByTarget } from "./batch.js";
+import type { BatchOutcome } from "./queue.js";
 import {
   capFindings,
   detectCommand,
@@ -97,34 +99,79 @@ export interface RunAstGrepOptions {
   readonly timeoutMs?: number;
 }
 
+function emptyAstGrepResult(): RulePackFileResult {
+  return Object.freeze({
+    analyzer: "ast-grep",
+    toolVersion: "",
+    findings: Object.freeze<RulePackFinding[]>([]),
+  });
+}
+
+/**
+ * `--config <sgconfig.yml>`, NOT `--rule <dir>`: ast-grep's `--rule`
+ * takes exactly one rule file and can't repeat, so a rule directory has
+ * to go through the project config.
+ */
+function astGrepArgs(ruleDirs: ReadonlyArray<string>, targets: ReadonlyArray<string>): string[] {
+  return ["scan", "--json", "--config", sgConfigForRuleDirs(ruleDirs), ...targets];
+}
+
 export async function runAstGrep(
   filePath: string,
   opts: RunAstGrepOptions,
   signal?: AbortSignal,
 ): Promise<RulePackFileResult> {
-  if (opts.ruleDirs.length === 0) {
-    return Object.freeze({
-      analyzer: "ast-grep",
-      toolVersion: "",
-      findings: Object.freeze<RulePackFinding[]>([]),
-    });
-  }
-  // `--config <sgconfig.yml>`, NOT `--rule <dir>`: ast-grep's `--rule`
-  // takes exactly one rule file and can't repeat, so a rule directory
-  // has to go through the project config.
-  const args = ["scan", "--json", "--config", sgConfigForRuleDirs(opts.ruleDirs), filePath];
+  if (opts.ruleDirs.length === 0) return emptyAstGrepResult();
   // `signal` flows from the queue's per-task abort; aborting kills the
   // ast-grep subprocess so a timeout reliably reclaims resources
   // (#197).
-  const { stdout } = await execFileBackground(opts.command, args, {
-    timeout: opts.timeoutMs ?? 30_000,
-    maxBuffer: 16 * 1024 * 1024,
-    ...(signal !== undefined ? { signal } : {}),
-  });
+  const { stdout } = await execFileBackground(
+    opts.command,
+    astGrepArgs(opts.ruleDirs, [filePath]),
+    {
+      timeout: opts.timeoutMs ?? 30_000,
+      maxBuffer: 16 * 1024 * 1024,
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
   return parseAstGrepJson(stdout, opts.maxFindingsPerFile);
 }
 
-interface AstGrepMatch {
+/**
+ * Run ast-grep once over many files (#591). ast-grep reports a missing
+ * target on stderr, scans the rest and exits 0, the same as a per-file
+ * run of a missing file (empty, complete). A non-zero exit or
+ * unparseable stdout rejects, which sends the batch to the queue's
+ * per-file fallback. The findings cap applies per file after the split.
+ */
+export async function runAstGrepBatch(
+  files: ReadonlyArray<string>,
+  opts: RunAstGrepOptions & { readonly timeoutMs: number },
+  signal?: AbortSignal,
+): Promise<ReadonlyMap<string, BatchOutcome>> {
+  if (opts.ruleDirs.length === 0) {
+    return new Map(
+      files.map((f): [string, BatchOutcome] => [f, { ok: true, payload: emptyAstGrepResult() }]),
+    );
+  }
+  const { stdout } = await execFileBackground(opts.command, astGrepArgs(opts.ruleDirs, files), {
+    timeout: opts.timeoutMs,
+    maxBuffer: BATCH_MAX_BUFFER,
+    ...(signal !== undefined ? { signal } : {}),
+  });
+  const grouped = groupByTarget("ast-grep", files, astGrepMatches(JSON.parse(stdout)), (m) =>
+    typeof m.file === "string" ? m.file : "",
+  );
+  return new Map(
+    files.map((f): [string, BatchOutcome] => [
+      f,
+      { ok: true, payload: parseAstGrepMatches(grouped.get(f) ?? [], opts.maxFindingsPerFile) },
+    ]),
+  );
+}
+
+export interface AstGrepMatch {
+  file?: unknown;
   ruleId?: unknown;
   rule_id?: unknown;
   severity?: unknown;
@@ -141,17 +188,23 @@ export function parseAstGrepJson(json: string, cap: number): RulePackFileResult 
   try {
     parsed = JSON.parse(json);
   } catch {
-    return Object.freeze({
-      analyzer: "ast-grep",
-      toolVersion: "",
-      findings: Object.freeze<RulePackFinding[]>([]),
-    });
+    return emptyAstGrepResult();
   }
-  const matches: AstGrepMatch[] = Array.isArray(parsed)
-    ? (parsed as AstGrepMatch[])
-    : Array.isArray((parsed as { matches?: unknown }).matches)
-      ? (parsed as { matches: AstGrepMatch[] }).matches
-      : [];
+  return parseAstGrepMatches(astGrepMatches(parsed), cap);
+}
+
+/** The match list: a bare array, or the `matches` envelope. */
+function astGrepMatches(parsed: unknown): AstGrepMatch[] {
+  if (Array.isArray(parsed)) return parsed as AstGrepMatch[];
+  const envelope = (parsed ?? {}) as { matches?: unknown };
+  return Array.isArray(envelope.matches) ? (envelope.matches as AstGrepMatch[]) : [];
+}
+
+/** Findings for one file's slice of ast-grep matches (#591), capped. */
+export function parseAstGrepMatches(
+  matches: ReadonlyArray<AstGrepMatch>,
+  cap: number,
+): RulePackFileResult {
   const out: RulePackFinding[] = [];
   for (const m of matches) {
     const ruleId =

@@ -4,13 +4,20 @@
  * scenarios elsewhere; here we pin the CSV-shape contract.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   detectLizard,
   parseLizardCsv,
+  parseLizardCsvBatch,
   parseLizardRow,
   splitCsvLine,
 } from "../../src/analyzers/lizard.js";
+import {
+  FIXTURE_FILES,
+  RECORDED_TARGETS,
+  recordedBatch,
+  recordedSingle,
+} from "../helpers/analyzer-fixtures.js";
 
 /**
  * Recorded with `lizard --csv "lizard fixture/shapes.ts"` (lizard
@@ -120,6 +127,61 @@ describe("parseLizardCsv on lizard 1.23+ output (#598)", () => {
 
   it("rejects a row with no usable line range", () => {
     expect(parseLizardRow(splitCsvLine('4,1,19,2,5,"nowhere","a.ts","f","f ( )"'))).toBeNull();
+  });
+});
+
+describe("parseLizardCsvBatch (#591)", () => {
+  it("splits a recorded batch run so each file equals its own single-file run", () => {
+    const batch = parseLizardCsvBatch(RECORDED_TARGETS, recordedBatch("lizard"));
+    expect([...batch.keys()]).toEqual(RECORDED_TARGETS);
+    FIXTURE_FILES.forEach((name, i) => {
+      const target = RECORDED_TARGETS[i] ?? "";
+      const single = parseLizardCsv(target, recordedSingle("lizard", name));
+      expect(single.functions.length).toBeGreaterThan(0);
+      expect(batch.get(target)).toEqual(single);
+      expect(JSON.stringify(batch.get(target))).toBe(JSON.stringify(single));
+    });
+  });
+
+  it("keeps rows for the path with a space and the path with a comma", () => {
+    const batch = parseLizardCsvBatch(RECORDED_TARGETS, recordedBatch("lizard"));
+    expect(batch.get("/work/fixture/src/with space.ts")?.functions.map((f) => f.name)).toEqual([
+      "greet",
+      "(anonymous)",
+      "(anonymous)",
+    ]);
+    expect(batch.get("/work/fixture/src/with,comma.ts")?.functions).toEqual([
+      { name: "pick", nloc: 7, ccn: 4, tokens: 51, parameters: 3, lineFrom: 1, lineTo: 8 },
+      { name: "run", nloc: 3, ccn: 1, tokens: 15, parameters: 1, lineFrom: 8, lineTo: 10 },
+    ]);
+  });
+
+  it("maps a target with no rows to an empty function list", () => {
+    const extra = "/work/fixture/src/notes.md";
+    const batch = parseLizardCsvBatch([...RECORDED_TARGETS, extra], recordedBatch("lizard"));
+    expect(batch.get(extra)).toEqual({ file: extra, functions: [] });
+  });
+
+  it("drops rows for paths outside the target set", () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const [alpha] = RECORDED_TARGETS;
+      const batch = parseLizardCsvBatch([alpha ?? ""], recordedBatch("lizard"));
+      expect([...batch.keys()]).toEqual([alpha]);
+      expect(batch.get(alpha ?? "")?.functions.map((f) => f.name)).toEqual(["add", "classify"]);
+      expect(errors).toHaveBeenCalledTimes(1);
+      expect(String(errors.mock.calls[0]?.[0])).toContain("dropped 5 result(s)");
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it("matches targets after path normalisation", () => {
+    const batch = parseLizardCsvBatch(
+      ["/work/fixture/./src/alpha.ts"],
+      '4,1,19,2,5,"add@1-5@/work/fixture/src/alpha.ts","/work/fixture/src/alpha.ts","add","add ( a , b )",1,5\n',
+    );
+    expect(batch.get("/work/fixture/./src/alpha.ts")?.functions).toHaveLength(1);
   });
 });
 

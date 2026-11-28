@@ -15,11 +15,53 @@
  *   - lastRunAt: ISO timestamp of the most recent completion
  *   - failures: count of tasks that ended in `failed` state since boot
  *   - deferred: background tasks held while on battery (#590)
+ *
+ * Batching (#591): tasks that carry a `batch` spec and share its key
+ * (same analyzer, project and effective config) are grouped into one
+ * `runMany` invocation of up to `maxSize` targets. A batch holds one
+ * concurrency slot; a failed batch re-runs each task through its own
+ * `run`, one after another in the same slot.
  */
 
 import { POWER_RECHECK_MS } from "../power.js";
 
 export type EnrichmentStatus = "pending" | "running" | "complete" | "failed" | "skipped";
+
+/** One target's result from a batch invocation. */
+export type BatchOutcome =
+  | { readonly ok: true; readonly payload: unknown }
+  | { readonly ok: false; readonly error: string };
+
+/** How tasks of one analyzer share a single invocation (#591). */
+export interface BatchSpec {
+  /** `${analyzer}:${projectId}:${configFingerprint}`; only equal keys share a run. */
+  readonly key: string;
+  /** Upper bound on tasks per invocation (analyzers.batch_size at enqueue time). */
+  readonly maxSize: number;
+  /**
+   * One invocation over many targets. Should return an outcome for every
+   * target; a missing one fails that task only. Rejecting (non-zero exit,
+   * unparseable output, timeout, abort) sends every task in the batch to
+   * its single-file `run`.
+   */
+  readonly runMany: (
+    targets: ReadonlyArray<string>,
+    opts: { readonly signal: AbortSignal; readonly timeoutMs: number },
+  ) => Promise<ReadonlyMap<string, BatchOutcome>>;
+}
+
+/** Each extra file in a batch adds this much to the batch timeout (#591). */
+export const BATCH_PER_EXTRA_FILE_MS = 2_000;
+/** A batch timeout never exceeds this multiple of the per-task timeout. */
+export const BATCH_TIMEOUT_CAP = 10;
+
+/** Timeout for a batch of `size` tasks: per-task + 2 s per extra file, capped. */
+export function batchTimeoutMs(perTaskTimeoutMs: number, size: number): number {
+  return Math.min(
+    perTaskTimeoutMs + Math.max(0, size - 1) * BATCH_PER_EXTRA_FILE_MS,
+    perTaskTimeoutMs * BATCH_TIMEOUT_CAP,
+  );
+}
 
 export interface EnrichmentTask {
   /** Stable identity: analyzer + content-hash + chunk/file scope. */
@@ -44,6 +86,12 @@ export interface EnrichmentTask {
    * `pauseBackground()` is true. Foreground tasks overtake it.
    */
   readonly background?: boolean;
+  /**
+   * Batch membership (#591). `target` is the file's absolute path; the
+   * queue groups waiting tasks with equal `spec.key`. Absent = always
+   * runs alone through `run`.
+   */
+  readonly batch?: { readonly spec: BatchSpec; readonly target: string };
 }
 
 export interface EnrichmentResult {
@@ -53,6 +101,7 @@ export interface EnrichmentResult {
   readonly error?: string;
   readonly enqueuedAt: string;
   readonly completedAt: string;
+  /** Wall time of the invocation that produced this result; for a batch, the whole batch's. */
   readonly elapsedMs: number;
 }
 
@@ -79,6 +128,7 @@ const DEFAULT_TIMEOUT_MS = 60_000;
 
 interface QueueSnapshot {
   readonly depth: number;
+  /** Task ids in flight. A batch counts each of its tasks, so this can exceed `concurrency`. */
   readonly running: number;
   readonly lastRunAt: string | null;
   readonly failures: number;
@@ -112,7 +162,7 @@ export class EnrichmentQueue {
   private readonly onResult: (result: EnrichmentResult) => void;
   private readonly pauseBackground: () => boolean;
   private resumeTimer: NodeJS.Timeout | null = null;
-  private readonly waiting: EnrichmentTask[] = [];
+  private waiting: EnrichmentTask[] = [];
   private readonly enqueuedAt = new Map<string, string>();
   private readonly seen = new Map<string, SeenRecord>();
   private readonly inflight = new Set<string>();
@@ -120,6 +170,9 @@ export class EnrichmentQueue {
   private completionsSinceBoot = 0;
   private lastRunAt: string | null = null;
   private draining = false;
+  private drainScheduled = false;
+  /** Concurrency slots in use; a batch takes one however many tasks it holds. */
+  private activeSlots = 0;
 
   constructor(options: EnrichmentQueueOptions = {}) {
     this.concurrency = Math.max(1, options.concurrency ?? DEFAULT_CONCURRENCY);
@@ -146,8 +199,22 @@ export class EnrichmentQueue {
     if (this.inflight.has(task.id)) return false;
     this.waiting.push(task);
     this.enqueuedAt.set(task.id, new Date().toISOString());
-    void this.drain();
+    this.scheduleDrain();
     return true;
+  }
+
+  /**
+   * One drain on the next macrotask (#591), so a synchronous burst (the
+   * backfill loop, one file's analyzers from afterFileIndexed) is fully
+   * queued before the first batch forms.
+   */
+  private scheduleDrain(): void {
+    if (this.drainScheduled) return;
+    this.drainScheduled = true;
+    setImmediate(() => {
+      this.drainScheduled = false;
+      this.drain();
+    });
   }
 
   /** Mark a task id as stale so the next enqueue re-runs it. */
@@ -172,19 +239,50 @@ export class EnrichmentQueue {
   }
 
   /**
-   * Index of the first waiting task that may start now, or -1. FIFO
-   * within each class; foreground tasks overtake paused background ones.
-   * `pauseBackground` is consulted only when a background task is next
-   * in line, so its deferral log never fires for an all-foreground queue.
+   * Runnable predicate for one drain pass: the first waiting task it
+   * accepts starts next, so FIFO holds within each class and foreground
+   * tasks overtake paused background ones. `pauseBackground` is consulted
+   * only when a background task is considered, and at most once per pass,
+   * so its deferral log never fires for an all-foreground queue.
    */
-  private nextRunnable(): number {
+  private runnablePredicate(): (t: EnrichmentTask) => boolean {
     let paused: boolean | null = null;
-    for (let i = 0; i < this.waiting.length; i++) {
-      if (this.waiting[i]?.background !== true) return i;
+    return (t) => {
+      if (t.background !== true) return true;
       paused ??= this.pauseBackground();
-      if (!paused) return i;
+      return !paused;
+    };
+  }
+
+  /**
+   * Remove and return the head plus, when it is batchable, every later
+   * runnable waiting task with the same batch key, in FIFO order, up to
+   * the spec's maxSize. Held background tasks never join a group.
+   */
+  private takeGroup(index: number, runnable: (t: EnrichmentTask) => boolean): EnrichmentTask[] {
+    const head = this.waiting[index];
+    if (head === undefined) return [];
+    const spec = head.batch?.spec;
+    if (spec === undefined || spec.maxSize <= 1) {
+      this.waiting.splice(index, 1);
+      return [head];
     }
-    return -1;
+    const group: EnrichmentTask[] = [head];
+    const targets = new Set<string>([head.batch?.target ?? ""]);
+    const taken = new Set<EnrichmentTask>([head]);
+    for (let i = index + 1; i < this.waiting.length && group.length < spec.maxSize; i++) {
+      const t = this.waiting[i];
+      if (t === undefined || t.batch === undefined || t.batch.spec.key !== spec.key) continue;
+      if (targets.has(t.batch.target) || !runnable(t)) continue;
+      group.push(t);
+      targets.add(t.batch.target);
+      taken.add(t);
+    }
+    // One pass instead of a splice per member: the backfill can leave
+    // thousands of tasks waiting.
+    if (group.length === 1) this.waiting.splice(index, 1);
+    else this.waiting = this.waiting.filter((t) => !taken.has(t));
+    return group;
   }
 
   /** Re-check paused background tasks later; one unref'd timer at a time. */
@@ -192,7 +290,7 @@ export class EnrichmentQueue {
     if (this.resumeTimer !== null) return;
     this.resumeTimer = setTimeout(() => {
       this.resumeTimer = null;
-      void this.drain();
+      this.drain();
     }, POWER_RECHECK_MS);
     this.resumeTimer.unref?.();
   }
@@ -204,62 +302,142 @@ export class EnrichmentQueue {
     }
   }
 
-  private async drain(): Promise<void> {
+  private drain(): void {
     if (this.draining) return;
     this.draining = true;
     try {
-      while (this.waiting.length > 0 && this.inflight.size < this.concurrency) {
-        const index = this.nextRunnable();
+      const runnable = this.runnablePredicate();
+      while (this.waiting.length > 0 && this.activeSlots < this.concurrency) {
+        const index = this.waiting.findIndex(runnable);
         if (index < 0) {
           // Only paused background tasks remain.
           this.armResumeTimer();
           break;
         }
-        const [task] = this.waiting.splice(index, 1);
-        if (task === undefined) break;
-        this.inflight.add(task.id);
-        const enqueued = this.enqueuedAt.get(task.id) ?? new Date().toISOString();
-        this.enqueuedAt.delete(task.id);
-        void this.runTask(task, enqueued).finally(() => {
-          this.inflight.delete(task.id);
-          // Schedule another drain pass; if there's nothing left it's a
-          // cheap no-op, and if a task arrived during this run it picks
-          // it up.
-          void this.drain();
-        });
+        const group = this.takeGroup(index, runnable);
+        const [head] = group;
+        if (head === undefined) break;
+        this.start(head, group);
       }
     } finally {
       this.draining = false;
     }
   }
 
+  /** Occupy one slot for `group` (a single task or a batch) and run it. */
+  private start(head: EnrichmentTask, group: ReadonlyArray<EnrichmentTask>): void {
+    this.activeSlots += 1;
+    const enqueued = new Map<string, string>();
+    const held = new Set<string>();
+    for (const t of group) {
+      this.inflight.add(t.id);
+      held.add(t.id);
+      enqueued.set(t.id, this.enqueuedAt.get(t.id) ?? new Date().toISOString());
+      this.enqueuedAt.delete(t.id);
+    }
+    // Release a task's inflight hold once, as soon as it has settled, so
+    // a fresh enqueue of an already-finished fallback task is accepted.
+    const release = (t: EnrichmentTask): void => {
+      if (held.delete(t.id)) this.inflight.delete(t.id);
+    };
+    const run =
+      group.length === 1
+        ? this.runTask(head, enqueued.get(head.id) ?? "")
+        : this.runBatch(group, enqueued, release);
+    void run.finally(() => {
+      this.activeSlots -= 1;
+      for (const t of group) release(t);
+      // Another pass right away: a cheap no-op when nothing waits, and
+      // it picks up tasks that arrived during this run. No deferral
+      // needed here; anything a burst enqueued is already waiting.
+      this.drain();
+    });
+  }
+
+  /**
+   * One invocation over the whole group (#591). On any failure of the
+   * invocation itself, each task re-runs through its own `run`,
+   * sequentially, inside this same slot.
+   */
+  private async runBatch(
+    group: ReadonlyArray<EnrichmentTask>,
+    enqueued: ReadonlyMap<string, string>,
+    release: (t: EnrichmentTask) => void,
+  ): Promise<void> {
+    const spec = group[0]?.batch?.spec;
+    if (spec === undefined) return;
+    const targets = group.map((t) => t.batch?.target ?? "");
+    const timeoutMs = batchTimeoutMs(this.perTaskTimeoutMs, group.length);
+    const controller = new AbortController();
+    const started = Date.now();
+    let outcomes: ReadonlyMap<string, BatchOutcome>;
+    try {
+      outcomes = await this.withTimeout(
+        spec.runMany(targets, { signal: controller.signal, timeoutMs }),
+        timeoutMs,
+        controller,
+      );
+    } catch (err) {
+      console.error(
+        `[enrichment] batch ${spec.key} (${group.length} files) failed: ` +
+          `${(err as Error).message ?? String(err)}; retrying per file`,
+      );
+      for (const t of group) {
+        await this.runTask(t, enqueued.get(t.id) ?? "");
+        release(t);
+      }
+      return;
+    }
+    for (const t of group) {
+      const target = t.batch?.target ?? "";
+      this.finish(
+        t,
+        enqueued.get(t.id) ?? "",
+        started,
+        outcomes.get(target) ?? {
+          ok: false,
+          error: `batch runner returned no result for ${target}`,
+        },
+      );
+    }
+  }
+
   private async runTask(task: EnrichmentTask, enqueuedAt: string): Promise<void> {
     const started = Date.now();
-    let payload: unknown;
-    let error: string | undefined;
-    let status: EnrichmentStatus = "complete";
     // Per-task AbortController so the timeout helper can signal the
     // runner (and any child process it spawned) to exit. Without this,
     // a hung semgrep / ast-grep subprocess would keep burning CPU and
     // holding fds long after the queue gave up on the task (#197).
     const controller = new AbortController();
+    let outcome: BatchOutcome;
     try {
-      payload = await this.withTimeout(
+      const payload = await this.withTimeout(
         task.run(controller.signal),
         this.perTaskTimeoutMs,
         controller,
       );
+      outcome = { ok: true, payload };
     } catch (err) {
-      status = "failed";
-      error = (err as Error).message ?? String(err);
-      this.failuresSinceBoot += 1;
+      outcome = { ok: false, error: (err as Error).message ?? String(err) };
     }
+    this.finish(task, enqueuedAt, started, outcome);
+  }
+
+  /** Completion path shared by single runs and batch members. */
+  private finish(
+    task: EnrichmentTask,
+    enqueuedAt: string,
+    started: number,
+    outcome: BatchOutcome,
+  ): void {
+    const status: EnrichmentStatus = outcome.ok ? "complete" : "failed";
+    if (!outcome.ok) this.failuresSinceBoot += 1;
     const completedAt = new Date().toISOString();
     const result: EnrichmentResult = Object.freeze({
       task,
       status,
-      ...(payload !== undefined ? { payload } : {}),
-      ...(error !== undefined ? { error } : {}),
+      ...(outcome.ok && outcome.payload !== undefined ? { payload: outcome.payload } : {}),
+      ...(outcome.ok ? {} : { error: outcome.error }),
       enqueuedAt,
       completedAt,
       elapsedMs: Date.now() - started,

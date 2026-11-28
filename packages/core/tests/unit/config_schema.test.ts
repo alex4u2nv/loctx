@@ -77,6 +77,27 @@ describe("analyzers.duplicates.winnow (#586)", () => {
   });
 });
 
+describe("analyzers.batchSize (#591)", () => {
+  const key = "analyzers.batchSize";
+
+  it("is in the schema with default 50 and bounds 1..500", () => {
+    expect(getField(key)).toMatchObject({
+      yamlPath: ["analyzers", "batch_size"],
+      type: "int",
+      default: 50,
+      min: 1,
+      max: 500,
+    });
+  });
+
+  it("accepts the bounds and rejects 0 and 501", () => {
+    expect(validatePatch({ [key]: 1 })).toEqual([]);
+    expect(validatePatch({ [key]: 500 })).toEqual([]);
+    expect(validatePatch({ [key]: 0 })).toHaveLength(1);
+    expect(validatePatch({ [key]: 501 })).toHaveLength(1);
+  });
+});
+
 describe("embedding.idleUnloadMinutes (#588)", () => {
   const key = "embedding.idleUnloadMinutes";
 

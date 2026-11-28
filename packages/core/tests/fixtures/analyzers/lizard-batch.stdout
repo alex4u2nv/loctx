@@ -1,0 +1,7 @@
+4,1,19,2,5,"add@1-5@/work/fixture/src/alpha.ts","/work/fixture/src/alpha.ts","add","add ( a , b )",1,5
+9,3,40,1,9,"classify@5-13@/work/fixture/src/alpha.ts","/work/fixture/src/alpha.ts","classify","classify ( n )",5,13
+5,1,27,2,6,"greet@1-6@/work/fixture/src/with space.ts","/work/fixture/src/with space.ts","greet","greet ( name , greeting )",1,6
+3,1,7,0,3,"(anonymous)@7-9@/work/fixture/src/with space.ts","/work/fixture/src/with space.ts","(anonymous)","(anonymous)",7,9
+3,1,12,0,5,"(anonymous)@6-10@/work/fixture/src/with space.ts","/work/fixture/src/with space.ts","(anonymous)","(anonymous)",6,10
+7,4,51,3,8,"pick@1-8@/work/fixture/src/with,comma.ts","/work/fixture/src/with,comma.ts","pick","pick ( items , index , fallback )",1,8
+3,1,15,1,3,"run@8-10@/work/fixture/src/with,comma.ts","/work/fixture/src/with,comma.ts","run","run ( code )",8,10

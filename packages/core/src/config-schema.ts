@@ -373,6 +373,16 @@ export const CONFIG_SCHEMA: ReadonlyArray<SectionSchema> = Object.freeze([
         min: 1_000,
         max: 600_000,
       },
+      {
+        key: "analyzers.batchSize",
+        yamlPath: ["analyzers", "batch_size"],
+        label: "batch_size",
+        help: "Max files per lizard / semgrep / ast-grep process. 1 disables batching.",
+        type: "int",
+        default: 50,
+        min: 1,
+        max: 500,
+      },
     ],
   },
   {

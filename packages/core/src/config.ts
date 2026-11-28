@@ -114,6 +114,12 @@ export interface AnalyzerConfig {
   readonly concurrency: number;
   /** Per-task timeout in milliseconds. */
   readonly perTaskTimeoutMs: number;
+  /**
+   * Max files per external-analyzer invocation (#591): lizard, semgrep
+   * and ast-grep tasks of one project and config share one process.
+   * 1 disables batching.
+   */
+  readonly batchSize: number;
   /** Lizard complexity analyzer (#62). */
   readonly lizard: LizardAnalyzerConfig;
   /** Duplicate-code detector (#65). Pure-JS token-window hashing, no external deps. */
@@ -432,6 +438,7 @@ const DEFAULT_ANALYZERS: AnalyzerConfig = Object.freeze({
   backgroundEnabled: true,
   concurrency: 2,
   perTaskTimeoutMs: 60_000,
+  batchSize: 50,
   lizard: Object.freeze({ enabled: true, command: "lizard" }),
   duplicates: Object.freeze({
     enabled: true,
@@ -836,6 +843,15 @@ function mergeAnalyzers(
       "per_task_timeout_ms",
       INT_NON_NEG,
       DEFAULT_ANALYZERS.perTaskTimeoutMs,
+    ),
+    // 0 would mean "no files per run"; clamp to 1 (batching off). The
+    // 500 ceiling matches the schema and keeps argv far below ARG_MAX.
+    batchSize: Math.min(
+      500,
+      Math.max(
+        1,
+        pick("analyzers.batchSize", "batch_size", INT_NON_NEG, DEFAULT_ANALYZERS.batchSize),
+      ),
     ),
     lizard: mergeSection(section("lizard"), sources, "analyzers.lizard", DEFAULT_ANALYZERS.lizard, [
       { key: "enabled", kind: "bool" },

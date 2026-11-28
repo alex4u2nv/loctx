@@ -1,0 +1,50 @@
+[
+{
+  "text": "debugger",
+  "range": {
+    "byteOffset": {
+      "start": 204,
+      "end": 212
+    },
+    "start": {
+      "line": 10,
+      "column": 2
+    },
+    "end": {
+      "line": 10,
+      "column": 10
+    }
+  },
+  "file": "/work/fixture/src/alpha.ts",
+  "lines": "  debugger;",
+  "charCount": {
+    "leading": 2,
+    "trailing": 1
+  },
+  "language": "TypeScript",
+  "ruleId": "loctx-no-debugger-ts",
+  "severity": "warning",
+  "note": null,
+  "message": "Leftover `debugger` statement — remove before committing.",
+  "labels": [
+    {
+      "text": "debugger",
+      "range": {
+        "byteOffset": {
+          "start": 204,
+          "end": 212
+        },
+        "start": {
+          "line": 10,
+          "column": 2
+        },
+        "end": {
+          "line": 10,
+          "column": 10
+        }
+      },
+      "style": "primary"
+    }
+  ]
+}
+]

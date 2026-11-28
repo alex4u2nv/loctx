@@ -1,0 +1,10 @@
+export function pick(items: string[], index: number, fallback: string): string {
+  for (const item of items) {
+    if (item === "") continue;
+  }
+  return index < items.length ? items[index] : fallback;
+}
+
+export function run(code: string): unknown {
+  return eval(code);
+}

@@ -22,6 +22,8 @@
  */
 
 import { execFileBackground } from "../proc.js";
+import { BATCH_MAX_BUFFER, groupByTarget } from "./batch.js";
+import type { BatchOutcome } from "./queue.js";
 import { detectCommand } from "./rule-pack.js";
 
 /** Bumped to 2 in #598: v1 rows were stored empty by the old parser. */
@@ -75,19 +77,73 @@ export async function runLizard(
 }
 
 /**
+ * Run lizard once over many files (#591): `lizard --csv <f1> <f2> …`
+ * emits one row per function across all of them. Missing files and
+ * unsupported extensions produce no rows and exit 0, exactly as a
+ * per-file run does, so every target gets `{ ok: true }`. A non-zero
+ * exit rejects, which sends the batch to the queue's per-file fallback.
+ */
+export async function runLizardBatch(
+  command: string,
+  files: ReadonlyArray<string>,
+  opts: { readonly timeoutMs: number },
+  signal?: AbortSignal,
+): Promise<ReadonlyMap<string, BatchOutcome>> {
+  const { stdout } = await execFileBackground(command, ["--csv", ...files], {
+    timeout: opts.timeoutMs,
+    maxBuffer: BATCH_MAX_BUFFER,
+    ...(signal !== undefined ? { signal } : {}),
+  });
+  const parsed = parseLizardCsvBatch(files, stdout);
+  return new Map(
+    files.map((f): [string, BatchOutcome] => [f, { ok: true, payload: parsed.get(f) }]),
+  );
+}
+
+/**
+ * Split a multi-file lizard CSV by its file column (#591). Every target
+ * maps to `{ file: target, functions }`, empty when lizard reported no
+ * rows for it, so each entry equals `parseLizardCsv(target, <that file's
+ * own run>)`. Rows for paths outside `files` are dropped.
+ */
+export function parseLizardCsvBatch(
+  files: ReadonlyArray<string>,
+  csv: string,
+): ReadonlyMap<string, LizardFileResult> {
+  const rows = csvLines(csv).flatMap((line) => {
+    const row = parseLizardRow(splitCsvLine(line));
+    return row === null ? [] : [row];
+  });
+  const grouped = groupByTarget("lizard", files, rows, (row) => row.file);
+  return new Map(
+    files.map((f): [string, LizardFileResult] => [
+      f,
+      Object.freeze({
+        file: f,
+        functions: Object.freeze((grouped.get(f) ?? []).map((row) => row.metric)),
+      }),
+    ]),
+  );
+}
+
+/** Non-empty, non-comment lines of lizard's CSV output (header included). */
+function csvLines(csv: string): string[] {
+  return csv
+    .split(/\r?\n/)
+    .map((raw) => raw.trim())
+    .filter((line) => line !== "" && !line.startsWith("#"));
+}
+
+/**
  * Parse lizard's CSV output. Empty lines, `#` comment lines, the
  * header row and any row `parseLizardRow` rejects are skipped; one bad
  * row never fails the file.
  */
 export function parseLizardCsv(file: string, csv: string): LizardFileResult {
-  const functions = csv
-    .split(/\r?\n/)
-    .map((raw) => raw.trim())
-    .filter((line) => line !== "" && !line.startsWith("#"))
-    .flatMap((line) => {
-      const row = parseLizardRow(splitCsvLine(line));
-      return row === null ? [] : [row.metric];
-    });
+  const functions = csvLines(csv).flatMap((line) => {
+    const row = parseLizardRow(splitCsvLine(line));
+    return row === null ? [] : [row.metric];
+  });
   return Object.freeze({ file, functions: Object.freeze(functions) });
 }
 

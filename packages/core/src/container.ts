@@ -27,6 +27,7 @@ import {
   detectLizard,
   detectSemgrep,
   EnrichmentQueue,
+  type EnrichmentTask,
   HEALTH_VERSION,
   HealthScheduler,
   isLicenseLikePath,
@@ -36,10 +37,13 @@ import {
   type QualityIndexReader,
   resolveDefinitionSchemas,
   runAstGrep,
+  runAstGrepBatch,
   runDefinitions,
   runLizard,
+  runLizardBatch,
   runQuality,
   runSemgrep,
+  runSemgrepBatch,
   SEMGREP_VERSION,
   toUnit,
 } from "./analyzers/index.js";
@@ -283,6 +287,15 @@ export const ANALYZERS: ReadonlyArray<AnalyzerDescriptor> = [
         contentSha,
         absPath,
         run: (signal) => runLizard(command, absPath, signal),
+        batch: {
+          target: absPath,
+          spec: {
+            key: `lizard:${project.id}:${command}`,
+            maxSize: config.analyzers.batchSize,
+            runMany: (targets, { signal, timeoutMs }) =>
+              runLizardBatch(command, targets, { timeoutMs }, signal),
+          },
+        },
       });
     },
   },
@@ -346,6 +359,18 @@ export const ANALYZERS: ReadonlyArray<AnalyzerDescriptor> = [
     command: (c) => c.analyzers.semgrep.command,
     buildTask: (config, { project, fileId, absPath, contentSha }) => {
       const sg = config.analyzers.semgrep;
+      const opts = {
+        command: sg.command,
+        ruleDirs: sg.ruleDirs,
+        registryConfig: sg.registryConfig,
+        maxFindingsPerFile: sg.maxFindingsPerFile,
+      };
+      const fingerprint = JSON.stringify([
+        sg.command,
+        sg.ruleDirs,
+        sg.registryConfig,
+        sg.maxFindingsPerFile,
+      ]);
       return analyzerTaskMeta({
         fileId,
         project,
@@ -353,17 +378,16 @@ export const ANALYZERS: ReadonlyArray<AnalyzerDescriptor> = [
         analyzerVersion: SEMGREP_VERSION,
         contentSha,
         absPath,
-        run: (signal) =>
-          runSemgrep(
-            absPath,
-            {
-              command: sg.command,
-              ruleDirs: sg.ruleDirs,
-              registryConfig: sg.registryConfig,
-              maxFindingsPerFile: sg.maxFindingsPerFile,
-            },
-            signal,
-          ),
+        run: (signal) => runSemgrep(absPath, opts, signal),
+        batch: {
+          target: absPath,
+          spec: {
+            key: `semgrep:${project.id}:${fingerprint}`,
+            maxSize: config.analyzers.batchSize,
+            runMany: (targets, { signal, timeoutMs }) =>
+              runSemgrepBatch(targets, { ...opts, timeoutMs }, signal),
+          },
+        },
       });
     },
   },
@@ -379,6 +403,8 @@ export const ANALYZERS: ReadonlyArray<AnalyzerDescriptor> = [
       // User rule dirs win; otherwise fall back to loctx's bundled starter set.
       const ruleDirs =
         ag.ruleDirs.length > 0 ? ag.ruleDirs : ag.bundledRules ? [bundledAstGrepRulesDir()] : [];
+      const opts = { command: ag.command, ruleDirs, maxFindingsPerFile: ag.maxFindingsPerFile };
+      const fingerprint = JSON.stringify([ag.command, ruleDirs, ag.maxFindingsPerFile]);
       return analyzerTaskMeta({
         fileId,
         project,
@@ -386,16 +412,16 @@ export const ANALYZERS: ReadonlyArray<AnalyzerDescriptor> = [
         analyzerVersion: AST_GREP_VERSION,
         contentSha,
         absPath,
-        run: (signal) =>
-          runAstGrep(
-            absPath,
-            {
-              command: ag.command,
-              ruleDirs,
-              maxFindingsPerFile: ag.maxFindingsPerFile,
-            },
-            signal,
-          ),
+        run: (signal) => runAstGrep(absPath, opts, signal),
+        batch: {
+          target: absPath,
+          spec: {
+            key: `ast-grep:${project.id}:${fingerprint}`,
+            maxSize: config.analyzers.batchSize,
+            runMany: (targets, { signal, timeoutMs }) =>
+              runAstGrepBatch(targets, { ...opts, timeoutMs }, signal),
+          },
+        },
       });
     },
   },
@@ -1132,6 +1158,8 @@ function analyzerTaskMeta(input: {
   contentSha: string;
   absPath: string;
   run: (signal?: AbortSignal) => Promise<unknown>;
+  /** External analyzers only (#591): how this task shares one invocation. */
+  batch?: EnrichmentTask["batch"];
 }) {
   return {
     id: `${input.analyzer}:${input.fileId}`,
@@ -1142,6 +1170,7 @@ function analyzerTaskMeta(input: {
     project: input.project,
     absPath: input.absPath,
     run: input.run,
+    ...(input.batch !== undefined ? { batch: input.batch } : {}),
   };
 }
 
