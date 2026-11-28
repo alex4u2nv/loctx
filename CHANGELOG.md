@@ -101,7 +101,11 @@
   `archive`, `restore` and `wake` of an archived project need one and say
   so. `wake`, `archive` and `restore` wait for the result and print the
   transition, how long it took, files re-embedded and how to undo it;
-  `--no-wait` returns once the daemon accepts. A 409 exits 2. New HTTP
+  `--no-wait` returns once the daemon accepts, and `--timeout <seconds>`
+  (default 30 minutes) bounds the wait, exiting non-zero while the op
+  keeps running in the daemon. A 409 exits 2. Without a daemon,
+  `loctx search` notices never promise a wake: they name the index date
+  and the `loctx wake` or `loctx restore` command instead. New HTTP
   routes `POST /api/projects/{sleep,wake,archive,restore,pin}`,
   `GET /api/lifecycle` and `POST /api/lifecycle/plan`; the long verbs
   check their preconditions first (`ProjectLifecycle.preflight`) and

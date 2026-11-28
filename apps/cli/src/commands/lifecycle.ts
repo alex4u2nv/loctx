@@ -22,7 +22,7 @@ import {
   readActiveDaemon,
   type StateRuntime,
 } from "@loctx/core";
-import type { Command } from "commander";
+import { type Command, InvalidArgumentError } from "commander";
 import {
   EXIT,
   fail,
@@ -33,9 +33,11 @@ import {
 } from "../lib/context.js";
 import {
   DaemonGoneError,
+  DEFAULT_LIFECYCLE_WAIT_MS,
   type LifecycleFailureView,
   type LifecycleResultView,
   type LifecycleRowView,
+  LifecycleWaitTimeout,
   waitForLifecycle,
   withDaemonClient,
   withDaemonOrLocal,
@@ -131,6 +133,22 @@ function requireDaemon(verb: string): void {
   }
 }
 
+interface WaitOptions {
+  readonly wait: boolean;
+  readonly timeoutMs: number;
+}
+
+/** `--timeout <seconds>`: a positive number, else a usage error. */
+function parseTimeoutSeconds(raw: string): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new InvalidArgumentError("expected a positive number of seconds.");
+  }
+  return n;
+}
+
+const TIMEOUT_HELP = `Stop waiting after this many seconds; the daemon keeps going (default ${DEFAULT_LIFECYCLE_WAIT_MS / 1000}).`;
+
 /**
  * POST a long verb, then wait (R3). Ctrl-C stops waiting only; the
  * daemon finishes the op, and the CLI says so before exiting.
@@ -139,7 +157,7 @@ async function runLong(
   client: DaemonClient,
   verb: LongVerb,
   project: Project,
-  wait: boolean,
+  opts: WaitOptions,
 ): Promise<void> {
   let accepted: Accepted;
   try {
@@ -149,7 +167,7 @@ async function runLong(
   }
   const ran = accepted.verb;
   const tag = `[loctx ${verb}]`;
-  if (!wait) {
+  if (!opts.wait) {
     console.error(
       `${tag} ${project.name}: ${ran} accepted; the daemon runs it in the background. Follow with \`loctx lifecycle\`.`,
     );
@@ -166,8 +184,17 @@ async function runLong(
   let result: LifecycleResultView | LifecycleFailureView | null;
   try {
     // The daemon's id: it derives it from the confined (realpath'd) root.
-    result = await waitForLifecycle(client, accepted.project.id, { since: accepted.acceptedAt });
+    result = await waitForLifecycle(client, accepted.project.id, {
+      since: accepted.acceptedAt,
+      timeoutMs: opts.timeoutMs,
+    });
   } catch (err) {
+    if (err instanceof LifecycleWaitTimeout) {
+      fail(
+        `${tag} ${project.name}: stopped waiting after ${Math.round(err.timeoutMs / 1000)}s; the ${ran} is still running in the daemon. ` +
+          "Check it with `loctx lifecycle`, or wait longer with `--timeout <seconds>`.",
+      );
+    }
     if (!(err instanceof DaemonGoneError)) throw err;
     fail(
       `${tag} the daemon went away while ${project.name} was being ${ran === "archive" ? "archived" : ran === "restore" ? "restored" : "woken"}. ` +
@@ -403,6 +430,18 @@ function reportLocally(runtime: StateRuntime): LifecycleReport {
 
 // ---- registration ------------------------------------------------------
 
+interface CliWaitOptions {
+  readonly wait: boolean;
+  readonly timeout?: number;
+}
+
+function waitOptions(opts: CliWaitOptions): WaitOptions {
+  return {
+    wait: opts.wait,
+    timeoutMs: opts.timeout !== undefined ? opts.timeout * 1000 : DEFAULT_LIFECYCLE_WAIT_MS,
+  };
+}
+
 export function registerProjectLifecycle(program: Command): void {
   program
     .command("sleep [path]")
@@ -435,11 +474,12 @@ export function registerProjectLifecycle(program: Command): void {
         "an archived one needs the daemon.",
     )
     .option("--no-wait", "Return once the daemon accepts the request.")
-    .action(async (path: string | undefined, opts: { wait: boolean }) => {
+    .option("--timeout <seconds>", TIMEOUT_HELP, parseTimeoutSeconds)
+    .action(async (path: string | undefined, opts: CliWaitOptions) => {
       const project = projectOrFail("wake", path);
       await withDaemonOrLocal({
         localRuntime: "state",
-        viaDaemon: (client) => runLong(client, "wake", project, opts.wait),
+        viaDaemon: (client) => runLong(client, "wake", project, waitOptions(opts)),
         viaLocal: async (runtime) => localTransition(runtime, "wake", project),
       });
     });
@@ -455,10 +495,11 @@ export function registerProjectLifecycle(program: Command): void {
               "Requires a running daemon; waits unless --no-wait.",
       )
       .option("--no-wait", "Return once the daemon accepts the request.")
-      .action(async (path: string | undefined, opts: { wait: boolean }) => {
+      .option("--timeout <seconds>", TIMEOUT_HELP, parseTimeoutSeconds)
+      .action(async (path: string | undefined, opts: CliWaitOptions) => {
         const project = projectOrFail(verb, path);
         requireDaemon(verb);
-        await withDaemonClient((client) => runLong(client, verb, project, opts.wait));
+        await withDaemonClient((client) => runLong(client, verb, project, waitOptions(opts)));
       });
   }
 

@@ -6,10 +6,12 @@
  */
 
 import { type DaemonClient, DaemonHttpError } from "@loctx/core";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DaemonGoneError,
+  DEFAULT_LIFECYCLE_WAIT_MS,
   type LifecycleRowView,
+  LifecycleWaitTimeout,
   waitForLifecycle,
 } from "../../src/lib/daemon-io.js";
 
@@ -121,5 +123,55 @@ describe("waitForLifecycle", () => {
     await expect(
       waitForLifecycle(client, "p-1", { since: SINCE, pollMs: 1 }),
     ).rejects.toBeInstanceOf(DaemonHttpError);
+  });
+});
+
+describe("waitForLifecycle deadline", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("gives up with LifecycleWaitTimeout once timeoutMs passes with the op still running", async () => {
+    vi.useFakeTimers();
+    const { client, gets } = scripted([row({ op: "archiving" })]);
+    const waiting = waitForLifecycle(client, "p-1", {
+      since: SINCE,
+      pollMs: 1000,
+      timeoutMs: 5000,
+    });
+    const settled = waiting.then(
+      () => null,
+      (err: unknown) => err,
+    );
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(await Promise.race([settled, Promise.resolve("pending")])).toBe("pending");
+    await vi.advanceTimersByTimeAsync(1);
+    const err = await settled;
+    expect(err).toBeInstanceOf(LifecycleWaitTimeout);
+    expect((err as LifecycleWaitTimeout).timeoutMs).toBe(5000);
+    // Polled at 0, 1s .. 5s; nothing after the deadline.
+    expect(gets).toHaveLength(6);
+  });
+
+  it("defaults to 30 minutes and still returns a result that lands before it", async () => {
+    vi.useFakeTimers();
+    expect(DEFAULT_LIFECYCLE_WAIT_MS).toBe(30 * 60 * 1000);
+    const steps = [
+      ...Array.from({ length: 29 * 60 }, () => row({ op: "restoring" })),
+      row({ lastResult: { ...RESULT, verb: "restore" } }),
+    ];
+    const { client } = scripted(steps);
+    const waiting = waitForLifecycle(client, "p-1", { since: SINCE });
+    await vi.advanceTimersByTimeAsync(29 * 60 * 1000);
+    expect(await waiting).toMatchObject({ ok: true, verb: "restore" });
+  });
+
+  it("the default deadline expires after 30 minutes", async () => {
+    vi.useFakeTimers();
+    const { client } = scripted([row({ op: "restoring" })]);
+    const settled = waitForLifecycle(client, "p-1", { since: SINCE }).then(
+      () => null,
+      (err: unknown) => err,
+    );
+    await vi.advanceTimersByTimeAsync(DEFAULT_LIFECYCLE_WAIT_MS);
+    expect(await settled).toBeInstanceOf(LifecycleWaitTimeout);
   });
 });

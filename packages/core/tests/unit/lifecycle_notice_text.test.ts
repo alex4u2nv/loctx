@@ -37,3 +37,33 @@ describe("lifecycleNoticeText", () => {
     );
   });
 });
+
+describe("lifecycleNoticeText without a daemon", () => {
+  const local = { daemon: false as const, root: "/w/demo" };
+
+  it("never promises a wake or restore, and says how to refresh", () => {
+    for (const scoped of [true, false]) {
+      expect(lifecycleNoticeText({ ...base, scoped, state: "sleeping" }, local)).toBe(
+        "demo is asleep; results come from the index as of 2026-11-20. It is refreshed when the daemon runs, or with `loctx wake /w/demo`.",
+      );
+      expect(lifecycleNoticeText({ ...base, scoped, state: "archived" }, local)).toBe(
+        "demo is archived; its files are not searched. Restore it with `loctx start`, then `loctx restore /w/demo`.",
+      );
+    }
+    expect(lifecycleNoticeText({ ...base, state: "awake", op: "archiving" }, local)).toBe(
+      "demo has an unfinished archive; the next `loctx start` finishes or rolls it back. Its files are not searched.",
+    );
+  });
+
+  it("no sentence says 'now' and an unknown root reads <path>", () => {
+    for (const state of ["sleeping", "archived"] as const) {
+      for (const op of [null, "archiving", "restoring"] as const) {
+        const text = lifecycleNoticeText({ ...base, state, op }, { daemon: false, root: null });
+        expect(text).not.toMatch(/\bnow\b|in a moment/);
+      }
+    }
+    expect(
+      lifecycleNoticeText({ ...base, state: "sleeping" }, { daemon: false, root: null }),
+    ).toContain("`loctx wake <path>`");
+  });
+});

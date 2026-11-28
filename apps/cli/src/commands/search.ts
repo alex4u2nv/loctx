@@ -146,7 +146,11 @@ export function registerSearchCommands(program: Command): void {
           try {
             // SearchResultRow is a Pick over the core SearchResult
             // (CLI-6), so the response passes through untranslated.
-            printSearchResponse(await runtime.searcher.search(request));
+            // No daemon answers here, so no notice may promise a wake (#596).
+            printSearchResponse(await runtime.searcher.search(request), (n) => ({
+              daemon: false,
+              root: runtime.state.getProjectRecord(n.projectId)?.root ?? null,
+            }));
           } catch (err) {
             if (err instanceof SearcherError) {
               // exitCode + return (not process.exit) so the runtime

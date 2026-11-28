@@ -266,6 +266,15 @@ describe("loctx CLI: lifecycle verbs without a daemon (#596)", () => {
     // Sleeping twice is a conflict.
     expect(runCli(["sleep", ctx.project]).status).toBe(2);
 
+    // No daemon: the search notice must not promise a wake.
+    const searched = runCli(["search", "authentication", "--path", ctx.project]);
+    expect(searched.status).toBe(0);
+    expect(searched.stderr).toMatch(
+      /# lifecycle: demo is asleep; results come from the index as of \d{4}-\d{2}-\d{2}\. It is refreshed when the daemon runs, or with `loctx wake \/.*demo`\./,
+    );
+    expect(searched.stderr).not.toContain("waking it now");
+    expect(lifecycleJson().projects[0]?.state).toBe("sleeping");
+
     const woke = runCli(["wake", ctx.project]);
     expect(woke.status).toBe(0);
     expect(woke.stderr).toContain("demo: sleeping → awake (no daemon; state only)");
@@ -277,6 +286,13 @@ describe("loctx CLI: lifecycle verbs without a daemon (#596)", () => {
     expect(unpinned.status).toBe(0);
     expect(unpinned.stderr).toContain("demo: unpinned");
     expect(lifecycleJson().projects[0]?.pinned).toBe(false);
+
+    // --timeout takes a positive number of seconds.
+    for (const bad of ["0", "-5", "soon"]) {
+      const r = runCli(["archive", ctx.project, "--timeout", bad]);
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("expected a positive number of seconds");
+    }
 
     for (const verb of ["archive", "restore"]) {
       const r = runCli([verb, ctx.project]);
@@ -343,7 +359,7 @@ describe("loctx CLI: lifecycle verbs against a daemon (#596)", () => {
     expect(runCli(["index", ctx.project]).status).toBe(0);
     await startDaemon();
 
-    const archived = runCli(["archive", ctx.project]);
+    const archived = runCli(["archive", ctx.project, "--timeout", "600"]);
     expect(archived.status).toBe(0);
     expect(archived.stderr).toMatch(
       /\[loctx archive\] demo: awake → archived, \d+(\.\d+)? (B|KB|MB) archive \(\d+\.\ds\)\./,

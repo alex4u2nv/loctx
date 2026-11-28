@@ -238,6 +238,17 @@ function isGone(err: unknown): boolean {
   return err instanceof TypeError && err.message === "fetch failed";
 }
 
+/** Thrown by {@link waitForLifecycle} when `timeoutMs` passes with the op still running. */
+export class LifecycleWaitTimeout extends Error {
+  constructor(readonly timeoutMs: number) {
+    super(`still running after ${Math.round(timeoutMs / 1000)}s`);
+    this.name = "LifecycleWaitTimeout";
+  }
+}
+
+/** Default `--timeout` for `wake`, `archive` and `restore`: 30 minutes. */
+export const DEFAULT_LIFECYCLE_WAIT_MS = 30 * 60 * 1000;
+
 /**
  * One project's lifecycle view: `GET /api/projects/:id` (opted-in and
  * orphaned projects), else the inventory list, where a deactivated
@@ -271,8 +282,9 @@ export async function fetchLifecycleRow(
  * daemon's `acceptedAt`). Null means the op settled without recording a
  * result (a wake of a project that was already awake). Each poll is one
  * short request, so the client's per-request timeout never bounds the
- * whole operation. A daemon that stops answering throws
- * {@link DaemonGoneError}.
+ * whole operation; `timeoutMs` does, throwing {@link LifecycleWaitTimeout}
+ * (the op keeps running in the daemon). A daemon that stops answering
+ * throws {@link DaemonGoneError}.
  */
 export async function waitForLifecycle(
   client: DaemonClient,
@@ -280,10 +292,14 @@ export async function waitForLifecycle(
   opts: {
     readonly since: string;
     readonly pollMs?: number;
+    /** Give up (the daemon keeps going) after this long; default 30 minutes. */
+    readonly timeoutMs?: number;
     readonly onTick?: (row: LifecycleRowView) => void;
   },
 ): Promise<LifecycleResultView | LifecycleFailureView | null> {
   const pollMs = opts.pollMs ?? 1000;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_LIFECYCLE_WAIT_MS;
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     let row: LifecycleRowView | null;
     try {
@@ -298,6 +314,8 @@ export async function waitForLifecycle(
       const last = row.lastResult;
       return last !== null && last.finishedAt >= opts.since ? last : null;
     }
-    await new Promise((resolve) => setTimeout(resolve, pollMs));
+    const left = deadline - Date.now();
+    if (left <= 0) throw new LifecycleWaitTimeout(timeoutMs);
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, left)));
   }
 }

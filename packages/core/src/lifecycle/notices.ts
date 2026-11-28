@@ -42,14 +42,29 @@ function sinceLabel(since: string | null): string {
 }
 
 /**
+ * Who answers the search. With a daemon, a scoped query wakes or
+ * restores the project in the background. Without one (a local CLI
+ * runtime) nothing does, so the sentence says how to refresh it instead;
+ * `root` names the project's path for the command, null when unknown.
+ */
+export type NoticeContext =
+  | { readonly daemon: true }
+  | { readonly daemon: false; readonly root: string | null };
+
+const WITH_DAEMON: NoticeContext = Object.freeze({ daemon: true });
+
+/**
  * The one user-facing sentence for a notice (#596). The CLI prints it;
- * the web client keeps a copy in `client/lib/lifecycle-text.ts` that a
- * web unit test holds equal to this one.
+ * the web client (always served by the daemon) keeps a copy of the
+ * daemon wording in `client/lib/lifecycle-text.ts` that a web unit test
+ * holds equal to this one.
  */
 export function lifecycleNoticeText(
   n: Pick<LifecycleNotice, "projectName" | "state" | "op" | "since" | "scoped">,
+  ctx: NoticeContext = WITH_DAEMON,
 ): string {
   const name = n.projectName;
+  if (!ctx.daemon) return localNoticeText(n, ctx.root ?? "<path>");
   if (n.op === "archiving") return `${name} is being archived; its files are not searched.`;
   if (n.op === "restoring") return `${name} is being restored; repeat the search in a moment.`;
   if (n.state === "archived") {
@@ -60,6 +75,22 @@ export function lifecycleNoticeText(
   return n.scoped
     ? `${name} is asleep; waking it now. Results come from the index as of ${sinceLabel(n.since)}.`
     : `${name} is asleep; its results come from the index as of ${sinceLabel(n.since)}.`;
+}
+
+/** No daemon: nothing wakes or restores, so say what is true and how to act. */
+function localNoticeText(
+  n: Pick<LifecycleNotice, "projectName" | "state" | "op" | "since">,
+  root: string,
+): string {
+  const name = n.projectName;
+  if (n.op !== null) {
+    const what = n.op === "archiving" ? "archive" : "restore";
+    return `${name} has an unfinished ${what}; the next \`loctx start\` finishes or rolls it back. Its files are not searched.`;
+  }
+  if (n.state === "archived") {
+    return `${name} is archived; its files are not searched. Restore it with \`loctx start\`, then \`loctx restore ${root}\`.`;
+  }
+  return `${name} is asleep; results come from the index as of ${sinceLabel(n.since)}. It is refreshed when the daemon runs, or with \`loctx wake ${root}\`.`;
 }
 
 /**
