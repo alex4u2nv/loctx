@@ -750,15 +750,23 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
         // Same pass reclaims SQLite (#582, #583): orphan sweep, gated
         // VACUUM, WAL truncate. Reported together so every caller (the
         // timer, the admin button, MCP) shows total bytes freed.
-        const sqlite = state.maintain();
-        if (sqlite.vacuumed || sqlite.orphanEnrichments > 0) {
-          console.error(
-            `[loctx compact] sqlite: vacuumed=${sqlite.vacuumed}, ` +
-              `orphan enrichments removed=${sqlite.orphanEnrichments}`,
-          );
+        // Best-effort: another connection (stdio MCP, a CLI command) can
+        // make VACUUM throw SQLITE_BUSY, and that must not discard the
+        // vector compaction that already succeeded.
+        const sqliteBefore = state.diskBytes();
+        try {
+          const sqlite = state.maintain();
+          if (sqlite.vacuumed || sqlite.orphanEnrichments > 0) {
+            console.error(
+              `[loctx compact] sqlite: vacuumed=${sqlite.vacuumed}, ` +
+                `orphan enrichments removed=${sqlite.orphanEnrichments}`,
+            );
+          }
+        } catch (err) {
+          console.error(`[loctx compact] sqlite maintenance skipped: ${(err as Error).message}`);
         }
-        const beforeBytes = vectorsBefore + sqlite.beforeBytes;
-        const afterBytes = vectorsAfter + sqlite.afterBytes;
+        const beforeBytes = vectorsBefore + sqliteBefore;
+        const afterBytes = vectorsAfter + state.diskBytes();
         maintenance.lastRunAt = new Date().toISOString();
         maintenance.lastFreedBytes = Math.max(0, beforeBytes - afterBytes);
         return { beforeBytes, afterBytes };
