@@ -256,6 +256,7 @@ async function startDaemon(
   dir: string,
   args: ReadonlyArray<string>,
   yaml: string,
+  extraEnv: NodeJS.ProcessEnv = {},
 ): Promise<Daemon> {
   const daemonPort = 35000 + Math.floor(Math.random() * 1000);
   mkdirSync(join(dir, "config"), { recursive: true });
@@ -266,7 +267,7 @@ async function startDaemon(
   );
   const proc = spawn(process.execPath, [CLI_PATH, "start", ...args], {
     cwd: dir,
-    env: daemonEnv(dir),
+    env: { ...daemonEnv(dir), ...extraEnv },
     stdio: ["ignore", "ignore", "pipe"],
   });
   let err = "";
@@ -389,6 +390,59 @@ describe("loctx start follows activations after boot (#593 R9, R10)", () => {
     await activate("second");
     await waitForLog(d, /periodic starting \(2 project\(s\)/);
   }, 20_000);
+});
+
+describe("loctx start lifecycle mode hot reload (#595 R14)", () => {
+  let daemon: Daemon | undefined;
+
+  beforeAll(async () => {
+    // One opted-in project, awake, last changed 400 days ago and never
+    // used: far past sleep_after_days. Rows are written before boot,
+    // without `loctx activate` (activation counts as use).
+    const dir = makeWorkspace("loctx-e2e-lifecycle-", ["idle"]);
+    const project = makeProject(join(dir, "idle"));
+    const state = new StateStore(join(dir, "data", "state.sqlite3"));
+    try {
+      state.upsertProjectWithActive(project, true);
+      state.setProjectLifecycle(project.id, "awake", new Date(Date.now() - 400 * 86_400_000));
+    } finally {
+      state.close();
+    }
+    daemon = await startDaemon(
+      dir,
+      ["--no-watch"],
+      "reconciliation:\n  run_on_start: false\n  interval_seconds: 0\nlifecycle:\n  mode: off\n",
+      { LOCTX_LIFECYCLE_TICK_MS: "500", LOCTX_POWER_SOURCE: "mains" },
+    );
+  }, 60_000);
+
+  afterAll(async () => {
+    await daemon?.stop();
+  }, 30_000);
+
+  async function writeConfig(patch: Record<string, unknown>): Promise<void> {
+    const d = daemon as Daemon;
+    const res = await fetch(`http://localhost:${d.port}/api/config/write`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ patch }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, reloaded: true });
+  }
+
+  it("off moves nothing; writing lifecycle.mode: auto makes the next tick execute", async () => {
+    const d = daemon as Daemon;
+    await sleep(1_500);
+    expect(d.stderr()).not.toMatch(/\[loctx lifecycle\]/);
+    await writeConfig({ "lifecycle.mode": "suggest" });
+    await waitForLog(d, /\[loctx lifecycle\] suggest: sleep idle/);
+    expect(d.stderr()).not.toMatch(/\[loctx lifecycle\] sleep idle: ok/);
+    await writeConfig({ "lifecycle.mode": "auto" });
+    await waitForLog(d, /\[loctx lifecycle\] sleep idle: ok/);
+    const res = await fetch(`http://localhost:${d.port}/api/projects`);
+    expect(await res.text()).toContain('"state":"sleeping"');
+  }, 30_000);
 });
 
 async function waitForReady(p: number, timeoutMs: number): Promise<void> {

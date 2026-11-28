@@ -70,6 +70,30 @@
   restores it. Purge, rebuild and both index resets delete the affected
   archive files. No schema change. Nothing archives a project on its
   own yet; the scheduler (#595) and the CLI and UI verbs (#596) follow.
+- A lifecycle scheduler decides when projects sleep, wake and archive
+  (#595). New config section `lifecycle`: `mode` (`off`, `suggest`,
+  `auto`; default `suggest`), `sleep_after_days` (7), `archive_after_days`
+  (30) and `disk_budget_mb` (0, MiB), each `0` disabling its rule. An
+  opted-in project idle for `sleep_after_days` sleeps; one idle for
+  `max(archive_after_days, sleep_after_days)` archives instead; a
+  deactivated project that still holds index data archives after the
+  same time; a sleeping project whose `.git/index` or root directory
+  changed since it went to sleep wakes. With a budget, the least
+  recently used sleeping, then deactivated, then idle awake projects are
+  archived until the projected footprint fits, never one used in the
+  last 24 hours. Pinned projects are never slept or archived, and busy
+  ones (reconciling, rebuild pending, mid-operation) get no action.
+  `suggest` computes and logs the plan and moves nothing, so an upgraded
+  install changes nothing on its own. `auto` runs the plan hourly (first
+  tick two minutes after boot): wakes, then sleeps, then at most two
+  archives, re-checking each project before acting, deferring while a
+  reconcile runs, and holding sleeps and archives (not wakes) on battery
+  with `resources.on_battery: defer`. Mode and thresholds apply on the
+  next tick after a config edit. One log line per changed plan and one
+  per action. The section is on the Config page and in
+  `loctx config init` output. The decision is a pure `planLifecycle`
+  function; the daemon's `LifecycleScheduler` keeps the last plan and
+  last execution report for the CLI and UI (#596).
 
 ### Changed
 

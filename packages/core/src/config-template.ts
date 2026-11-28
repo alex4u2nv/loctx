@@ -46,6 +46,15 @@ retrieval:
 maintenance:
   compact_interval_hours: 24
 
+# Project lifecycle. Idle projects sleep (no watcher, no periodic work),
+# then archive (compressed, no re-embedding on restore). A scoped query
+# or a user action brings a project back in every mode.
+lifecycle:
+  mode: suggest            # off | suggest | auto
+  sleep_after_days: 7      # 0 = never sleep automatically
+  archive_after_days: 30   # 0 = never archive by age
+  disk_budget_mb: 0        # 0 = no budget
+
 # Background work on battery. defer (default): periodic reconcile,
 # auto-compaction, health scoring and the startup analyzer backfill wait
 # for mains power. normal: run as on mains. Searches, watcher indexing and

@@ -26,6 +26,7 @@ import {
   findLegacyProjectConfig,
   inspectDaemonLockfile,
   inventoryProjects,
+  LifecycleScheduler,
   loadConfig,
   looksLikeFdExhaustion,
   NO_WATCHERS,
@@ -181,6 +182,18 @@ export async function start(bootConfig: Config, options: StartOptions): Promise<
   // Wake-on-use: a scoped search or tool call on a sleeping project
   // starts a wake in the background.
   runtime.activity.onTouch((id, source) => lifecycle.noteUse(id, source));
+  // The lifecycle scheduler (#595) reads `config.lifecycle` through the
+  // thunk on every tick, so a hot-reloaded mode or threshold applies on
+  // the next tick (R14).
+  const lifecycleScheduler = new LifecycleScheduler({
+    lifecycle,
+    state: runtime.state,
+    discovery: runtime.discovery,
+    reconciler: runtime.reconciler,
+    policy: () => config.lifecycle,
+    paths: config.paths,
+    backgroundGate: runtime.backgroundGate,
+  });
 
   if (watcherRegistry !== undefined) {
     await startWatchers(runtime, awakeAtBoot, config, watcherRegistry);
@@ -192,7 +205,14 @@ export async function start(bootConfig: Config, options: StartOptions): Promise<
   // them. The reconciler still runs in the background once scheduled —
   // it doesn't block startup — but it now waits for HTTP to be live.
   const httpStop = options.enableWeb
-    ? await startWeb(config, options, runtime, watcherRegistry, lifecycle, reloadConfig)
+    ? await startWeb(
+        config,
+        options,
+        runtime,
+        watcherRegistry,
+        { lifecycle, lifecycleScheduler },
+        reloadConfig,
+      )
     : async () => {
         /* no-op */
       };
@@ -201,6 +221,7 @@ export async function start(bootConfig: Config, options: StartOptions): Promise<
   // without a restart.
   const reconciliationStop = startReconciliation(runtime, () => awakeOptedIn(runtime), config);
   const maintenanceStop = startMaintenance(runtime, config);
+  const lifecycleStop = startLifecycle(lifecycleScheduler, config);
 
   // Catch-up backfill for analyzers that were enabled while the index was
   // already built (e.g. config edited then daemon restarted, or upgraded
@@ -256,6 +277,11 @@ export async function start(bootConfig: Config, options: StartOptions): Promise<
       maintenanceStop();
     } catch (err) {
       console.error(`[loctx start] maintenance stop threw: ${errorMessage(err)}`);
+    }
+    try {
+      lifecycleStop();
+    } catch (err) {
+      console.error(`[loctx start] lifecycle stop threw: ${errorMessage(err)}`);
     }
 
     // 2. Tear watcher subscriptions down so no new index events fire
@@ -582,6 +608,58 @@ function startMaintenance(runtime: Runtime, config: Config): () => void {
   return sched.stop;
 }
 
+// ---- lifecycle scheduler (#595) -----------------------------------------
+
+const LIFECYCLE_TICK_MS = 60 * 60 * 1000;
+const LIFECYCLE_FIRST_TICK_MS = 2 * 60 * 1000;
+const LIFECYCLE_BUSY_RETRY_MS = 5 * 60 * 1000;
+
+/**
+ * `LOCTX_LIFECYCLE_TICK_MS` (positive integer) replaces both the first-
+ * tick delay and the interval; integration and e2e tests use it. Read
+ * once when the loop starts. Anything else is ignored.
+ */
+export function lifecycleTickOverride(env: NodeJS.ProcessEnv = process.env): number | null {
+  const raw = env["LOCTX_LIFECYCLE_TICK_MS"];
+  if (raw === undefined || !/^[1-9][0-9]*$/.test(raw)) return null;
+  return Number(raw);
+}
+
+/**
+ * The daemon's lifecycle loop: first tick two minutes after boot, then
+ * hourly. Always armed, even in `off`, so switching `off → auto` by hot
+ * reload applies on the next tick (R14); an `off` tick costs one config
+ * read. A tick deferred by a running reconcile retries in 5 minutes
+ * (R13), one deferred by the battery gate re-checks with the other
+ * periodic loops (#590). Exported for the loop's tests.
+ */
+export function startLifecycle(
+  scheduler: Pick<LifecycleScheduler, "tick">,
+  config: Pick<Config, "lifecycle">,
+): () => void {
+  const override = lifecycleTickOverride();
+  const tickMs = override ?? LIFECYCLE_TICK_MS;
+  const firstTickMs = override ?? LIFECYCLE_FIRST_TICK_MS;
+  const sched = makeRescheduler();
+  const run = async (): Promise<void> => {
+    if (sched.isStopped()) return;
+    let next = tickMs;
+    try {
+      if (config.lifecycle.mode !== "off") {
+        const report = await scheduler.tick();
+        if (report.deferral === "reconcile") next = LIFECYCLE_BUSY_RETRY_MS;
+        else if (report.deferral === "battery") next = POWER_RECHECK_MS;
+      }
+    } catch (err) {
+      console.error(`[loctx lifecycle] tick failed: ${errorMessage(err)}`);
+    } finally {
+      sched.schedule(Math.min(next, tickMs), () => void run());
+    }
+  };
+  sched.schedule(firstTickMs, () => void run());
+  return sched.stop;
+}
+
 // ---- preflight ---------------------------------------------------------
 
 /**
@@ -675,7 +753,10 @@ async function startWeb(
   options: StartOptions,
   runtime: Runtime,
   watcherRegistry: WatcherRegistry | undefined,
-  lifecycle: ProjectLifecycle,
+  lifecycles: {
+    readonly lifecycle: ProjectLifecycle;
+    readonly lifecycleScheduler: LifecycleScheduler;
+  },
   onConfigWrite: () => void,
 ): Promise<() => Promise<void>> {
   const webDir = options.webDir ?? resolveWebDir();
@@ -693,6 +774,7 @@ async function startWeb(
       readonly runtime?: Runtime;
       readonly watcherRegistry?: WatcherRegistry;
       readonly lifecycle?: ProjectLifecycle;
+      readonly lifecycleScheduler?: LifecycleScheduler;
       readonly staticDir?: string;
       readonly onConfigWrite?: () => void | Promise<void>;
     }): { fetch: (req: Request) => Promise<Response> };
@@ -710,7 +792,8 @@ async function startWeb(
     runtime,
     staticDir,
     onConfigWrite,
-    lifecycle,
+    lifecycle: lifecycles.lifecycle,
+    lifecycleScheduler: lifecycles.lifecycleScheduler,
     ...(watcherRegistry !== undefined ? { watcherRegistry } : {}),
   });
   const handle = app.fetch;

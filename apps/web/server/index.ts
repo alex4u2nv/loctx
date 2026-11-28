@@ -13,6 +13,7 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import {
   buildRuntime,
   type Config,
+  type LifecycleScheduler,
   loadConfig,
   type ProjectLifecycle,
   type Runtime,
@@ -45,6 +46,12 @@ export interface CreateWebAppOptions {
    * project wakes it through this. Omitted by test harnesses.
    */
   readonly lifecycle?: ProjectLifecycle;
+  /**
+   * The daemon's lifecycle scheduler (#595): `lastPlan()`,
+   * `lastReport()` and `tick({ execute: false })` for the lifecycle API
+   * and /projects surfaces (#596). Omitted by test harnesses.
+   */
+  readonly lifecycleScheduler?: LifecycleScheduler;
   /**
    * Absolute path to the built SPA directory (`dist/client`). When set, we
    * serve static files and SPA fallback. When omitted, only /api and /mcp
