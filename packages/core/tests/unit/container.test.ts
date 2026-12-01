@@ -14,7 +14,7 @@
  * `ToolProbeCache` instance owned by each runtime.
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HEALTH_VERSION } from "../../src/analyzers/health-score.js";
@@ -25,6 +25,7 @@ import { loadConfig } from "../../src/config.js";
 import {
   ANALYZERS,
   backfillProjects,
+  backfillScope,
   buildRuntime,
   healthBackfillTargets,
   ToolProbeCache,
@@ -279,6 +280,7 @@ describe("background work skips sleeping and deactivated projects (#593 R12)", (
     const awake = { id: projectId("awake-1"), name: "awake", root: join(tmp, "awake") };
     const sleepy = { id: projectId("sleepy-1"), name: "sleepy", root: join(tmp, "sleepy") };
     const idle = { id: projectId("idle-1"), name: "idle", root: join(tmp, "idle") };
+    for (const p of [awake, sleepy, idle]) mkdirSync(p.root, { recursive: true });
     state.upsertProjectWithActive(awake, true);
     state.upsertProjectWithActive(sleepy, true);
     state.upsertProjectWithActive(idle, false);
@@ -348,6 +350,86 @@ describe("background work skips sleeping and deactivated projects (#593 R12)", (
       expect(walked.mock.calls.map(([id]) => id)).toEqual([alpha.id]);
       await runtime.enrichments.drainAll();
     } finally {
+      await runtime.close();
+    }
+  });
+});
+
+describe("background work skips projects whose folder is missing (#616)", () => {
+  it("backfillScope and the health targets leave a missing root out", () => {
+    const state = new StateStore(join(tmp, "state.sqlite3"));
+    try {
+      const here = { id: projectId("here-1"), name: "here", root: join(tmp, "here") };
+      const gone = { id: projectId("gone-1"), name: "gone", root: join(tmp, "gone") };
+      const goneIdle = { id: projectId("idle-1"), name: "idle", root: join(tmp, "idle") };
+      mkdirSync(here.root, { recursive: true });
+      state.upsertProjectWithActive(here, true);
+      state.upsertProjectWithActive(gone, true);
+      state.upsertProjectWithActive(goneIdle, false);
+      const ids = (rows: ReadonlyArray<{ id: string }>) => rows.map((r) => r.id).sort();
+
+      const scope = backfillScope(state);
+      expect(ids(scope.targets)).toEqual([here.id]);
+      expect(ids(scope.skipped)).toEqual([gone.id]);
+      expect(ids(scope.missing)).toEqual(ids([gone, goneIdle]));
+      expect(ids(backfillScope(state, [here.id]).missing)).toEqual([]);
+      expect(ids(backfillProjects(state))).toEqual([here.id]);
+      expect(healthBackfillTargets(state).map((p) => p.id)).toEqual([here.id]);
+      // The stat is injectable: the same rows with every root present.
+      expect(ids(backfillProjects(state, undefined, () => true))).toEqual(ids([here, gone]));
+    } finally {
+      state.close();
+    }
+  });
+
+  it("runtime.backfillAnalyzers enqueues nothing under a missing root, drops its failed rows, and picks the files up when the folder is back", async () => {
+    const workspace = join(tmp, "ws");
+    const mk = (name: string): Project => {
+      const root = join(workspace, name);
+      mkdirSync(join(root, "src"), { recursive: true });
+      mkdirSync(join(root, ".git"), { recursive: true });
+      writeFileSync(join(root, "src", `${name}.ts`), `export const ${name} = "${name}";\n`);
+      return Object.freeze({ id: projectId(`${name}-1`), name, root });
+    };
+    const config = makeTestConfig(workspace, join(tmp, "data"), {
+      analyzers: semgrepOnlyAnalyzers({ ruleDirs: [], registryConfig: "p/default" }),
+    });
+    const runtime = await buildRuntime(config);
+    const logs = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const [alpha, gone] = [mk("alpha"), mk("gone")];
+      for (const p of [alpha, gone]) await runtime.indexer.indexProject(p);
+      runtime.tools.seed(MISSING_SEMGREP, true);
+      const [file] = runtime.state.listFiles(gone.id);
+      if (file === undefined) throw new Error("gone has no indexed file");
+      const semgrep = descriptor("semgrep");
+      const row = (analyzer: string, status: "failed" | "complete") => ({
+        fileId: file.fileId,
+        analyzer,
+        analyzerVersion: semgrep.version,
+        contentSha: file.contentSha,
+        status,
+      });
+      runtime.state.upsertFileEnrichment({ ...row("semgrep", "failed"), error: "ENOENT" });
+      runtime.state.upsertFileEnrichment(row("lizard", "complete"));
+      const moved = `${gone.root}.moved`;
+      renameSync(gone.root, moved);
+
+      expect((await runtime.backfillAnalyzers(["semgrep"])).enqueued).toBe(1); // alpha only
+      expect(runtime.state.getFileEnrichment(file.fileId, "semgrep")).toBeNull();
+      expect(runtime.state.getFileEnrichment(file.fileId, "lizard")?.status).toBe("complete");
+      expect(logs.mock.calls.map(([line]) => line)).toContain(
+        "[loctx analyzers] backfill skipped 1 project(s) whose folder is missing; removed 1 failed enrichment row(s) under missing folders",
+      );
+      await runtime.enrichments.drainAll();
+
+      renameSync(moved, gone.root);
+      expect(
+        (await runtime.backfillAnalyzers(["semgrep"], { projectIds: [gone.id] })).enqueued,
+      ).toBe(1);
+      await runtime.enrichments.drainAll();
+    } finally {
+      logs.mockRestore();
       await runtime.close();
     }
   });

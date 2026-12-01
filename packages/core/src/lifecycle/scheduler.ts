@@ -19,7 +19,7 @@
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import type { WorkspaceDiscovery } from "../discovery.js";
-import { inventoryProjects } from "../discovery-inventory.js";
+import { inventoryProjects, isDirectory } from "../discovery-inventory.js";
 import type { Reconciler } from "../indexing/reconciler.js";
 import type { ProjectId } from "../models.js";
 import type { StoragePaths } from "../paths.js";
@@ -62,6 +62,8 @@ export interface SchedulerDeps {
   readonly footprintBytes?: (paths: StoragePaths) => number;
   /** Default: vectors + state DB + sidecars; the total split by chunk count. */
   readonly indexBytes?: (paths: StoragePaths) => number;
+  /** #616: the executor's re-check of a missing root. Default: {@link isDirectory}. */
+  readonly rootExists?: (path: string) => boolean;
   readonly log?: (line: string) => void;
 }
 
@@ -110,9 +112,10 @@ function changedOnDisk(rec: ProjectRecord, mtimeMs: (path: string) => number | n
 
 /**
  * Snapshot the workspace for {@link planLifecycle}. Candidates are every
- * opted-in discovered project plus every known, discovered, not-opted-in
- * one; orphaned (no longer discovered) and never-recorded projects are
- * left out (R5).
+ * opted-in discovered project, every known, discovered, not-opted-in
+ * one, and every orphaned (recorded, no longer discovered) one (#616),
+ * flagged `missing` when its root is not an existing directory.
+ * Never-recorded projects are left out (R5).
  */
 export function buildPlanInput(
   deps: Pick<SchedulerDeps, "state" | "discovery" | "reconciler" | "policy" | "paths"> & {
@@ -132,9 +135,13 @@ export function buildPlanInput(
   const indexTotal = (deps.indexBytes ?? indexSizeBytes)(deps.paths);
   const shares = attributeIndexBytes(indexTotal, state.chunkCountsByProject());
 
+  const missing = new Set<ProjectId>(
+    inventory.orphaned.filter((o) => !o.rootExists).map((o) => o.project.id),
+  );
   const ids: ProjectId[] = [
     ...inventory.active.map((a) => a.project.id),
     ...inventory.inactive.filter((i) => i.known).map((i) => i.project.id),
+    ...inventory.orphaned.map((o) => o.project.id),
   ];
   const candidates = ids.flatMap((id): PlanCandidate[] => {
     const rec = records.get(id);
@@ -156,7 +163,8 @@ export function buildPlanInput(
         lifecycleChangedAt: rec.lifecycleChangedAt,
         hasData: (fileStats.get(id)?.files ?? 0) > 0,
         indexBytes: archived ? 0 : (shares.get(id) ?? 0),
-        changedOnDisk: changedOnDisk(rec, mtimeMs),
+        changedOnDisk: !missing.has(id) && changedOnDisk(rec, mtimeMs),
+        missing: missing.has(id),
       }),
     ];
   });
@@ -177,6 +185,7 @@ const TRANSITION_REASON: Readonly<Record<PlanReason, TransitionReason>> = Object
   "idle-inactive": "schedule",
   budget: "budget",
   "changed-on-disk": "changed-on-disk",
+  "folder-missing": "schedule",
 });
 
 const VERB_RANK: Readonly<Record<PlannedAction["verb"], number>> = Object.freeze({
@@ -307,7 +316,8 @@ export class LifecycleScheduler {
       if (action.verb === "wake") await lifecycle.wake(action.projectId, opts);
       else if (action.verb === "sleep") await lifecycle.sleep(action.projectId, opts);
       else await lifecycle.archive(action.projectId, opts);
-      this.log(`[loctx lifecycle] ${action.verb} ${action.projectName}: ok`);
+      // The success line (name, states, duration) is ProjectLifecycle's,
+      // one per transition whoever started it.
       return Object.freeze({ action, ok: true, error: null });
     } catch (err) {
       const error = errorMessage(err);
@@ -345,6 +355,7 @@ export class LifecycleScheduler {
       indexBytes: 0,
       // The mtime observation stands; a wake re-checks the state it acts on.
       changedOnDisk: action.verb === "wake" && rec.lifecycle === "sleeping",
+      missing: !(this.deps.rootExists ?? isDirectory)(rec.root),
     };
     const now = this.clock();
     const idleMs = idleMsOf(candidate, now);

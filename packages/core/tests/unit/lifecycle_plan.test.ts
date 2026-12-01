@@ -46,6 +46,7 @@ function cand(name: string, over: Partial<PlanCandidate> = {}): PlanCandidate {
     hasData: true,
     indexBytes: 1_000_000,
     changedOnDisk: false,
+    missing: false,
     ...over,
   });
 }
@@ -267,6 +268,127 @@ describe("planLifecycle: age rules", () => {
       ["w", 2, 0],
       ["s", 7, 0],
     ]);
+  });
+});
+
+describe("planLifecycle: missing folders (#616)", () => {
+  interface Row {
+    readonly name: string;
+    readonly c: Partial<PlanCandidate>;
+    readonly policy?: Partial<LifecyclePolicy>;
+    readonly want: ReadonlyArray<string>;
+  }
+  const gone = (over: Partial<PlanCandidate> = {}): Partial<PlanCandidate> => ({
+    missing: true,
+    ...over,
+  });
+  const rows: ReadonlyArray<Row> = [
+    {
+      name: "off: nothing",
+      c: gone({ lastActivityAt: daysAgo(90) }),
+      policy: { mode: "off" },
+      want: [],
+    },
+    // R3: suggest archives at once.
+    {
+      name: "suggest: archive at once, idle 0",
+      c: gone({ lastActivityAt: NOW.toISOString() }),
+      want: ["archive:p:folder-missing"],
+    },
+    {
+      name: "suggest: archive even with both thresholds 0",
+      c: gone(),
+      policy: { sleepAfterDays: 0, archiveAfterDays: 0 },
+      want: ["archive:p:folder-missing"],
+    },
+    {
+      name: "suggest: not opted in still archives",
+      c: gone({ optedIn: false }),
+      want: ["archive:p:folder-missing"],
+    },
+    {
+      name: "suggest: sleeping archives (never a wake, even changed on disk)",
+      c: gone({ lifecycle: "sleeping", changedOnDisk: true }),
+      want: ["archive:p:folder-missing"],
+    },
+    { name: "suggest: pinned is left alone", c: gone({ pinned: true }), want: [] },
+    { name: "suggest: busy is left alone", c: gone({ busy: true }), want: [] },
+    { name: "suggest: no data, nothing to archive", c: gone({ hasData: false }), want: [] },
+    {
+      name: "suggest: already archived, nothing",
+      c: gone({ lifecycle: "archived", indexBytes: 0 }),
+      want: [],
+    },
+    // R4: auto waits for the grace.
+    {
+      name: "auto: one ms short of sleep_after_days: nothing (no sleep either)",
+      c: gone({ lastActivityAt: ago(7 * DAY_MS - 1) }),
+      policy: { mode: "auto" },
+      want: [],
+    },
+    {
+      name: "auto: archives at exactly sleep_after_days",
+      c: gone({ lastActivityAt: daysAgo(7) }),
+      policy: { mode: "auto" },
+      want: ["archive:p:folder-missing"],
+    },
+    {
+      name: "auto: sleep_after_days 0 falls back to archive_after_days (short)",
+      c: gone({ lastActivityAt: daysAgo(29) }),
+      policy: { mode: "auto", sleepAfterDays: 0 },
+      want: [],
+    },
+    {
+      name: "auto: sleep_after_days 0 falls back to archive_after_days (due)",
+      c: gone({ lastActivityAt: daysAgo(30) }),
+      policy: { mode: "auto", sleepAfterDays: 0 },
+      want: ["archive:p:folder-missing"],
+    },
+    {
+      name: "auto: both thresholds 0 never archives",
+      c: gone({ lastActivityAt: daysAgo(900) }),
+      policy: { mode: "auto", sleepAfterDays: 0, archiveAfterDays: 0 },
+      want: [],
+    },
+    {
+      name: "auto: pinned is left alone past the grace",
+      c: gone({ pinned: true, lastActivityAt: daysAgo(90) }),
+      policy: { mode: "auto" },
+      want: [],
+    },
+    {
+      name: "auto: busy is left alone past the grace",
+      c: gone({ busy: true, lastActivityAt: daysAgo(90) }),
+      policy: { mode: "auto" },
+      want: [],
+    },
+    {
+      name: "auto: a sleeping missing project archives after the grace",
+      c: gone({ lifecycle: "sleeping", lastActivityAt: daysAgo(8) }),
+      policy: { mode: "auto" },
+      want: ["archive:p:folder-missing"],
+    },
+  ];
+
+  it.each(rows)("$name", ({ c, policy, want }) => {
+    expect(brief(plan([cand("p", c)], policy).actions)).toEqual(want);
+  });
+
+  it("a missing archive frees bytes like any archive and sorts with the age archives", () => {
+    const p = plan(
+      [
+        cand("old", { lastActivityAt: daysAgo(40), indexBytes: 1_000 }),
+        cand("gone", { missing: true, lastActivityAt: daysAgo(50), indexBytes: 2_000 }),
+      ],
+      {},
+      10_000,
+    );
+    expect(brief(p.actions)).toEqual(["archive:gone:folder-missing", "archive:old:idle"]);
+    expect(p.projectedBytes).toBe(
+      10_000 -
+        Math.round(1_000 * (1 - ARCHIVE_SIZE_RATIO)) -
+        Math.round(2_000 * (1 - ARCHIVE_SIZE_RATIO)),
+    );
   });
 });
 
@@ -515,6 +637,8 @@ function rng(seed: number): () => number {
  */
 function rejection(a: PlannedAction, c: PlanCandidate): string | null {
   if (c.busy) return "busy";
+  // #616: sleeping or waking a missing folder frees nothing and wakes nothing.
+  if (c.missing && a.verb !== "archive") return "missing";
   if (a.verb === "sleep") {
     if (!c.optedIn) return "not_activated";
     if (c.lifecycle !== "awake") return "wrong_state";
@@ -553,6 +677,7 @@ describe("planLifecycle: property", () => {
           hasData: r() < 0.8,
           indexBytes: lifecycle === "archived" ? 0 : Math.floor(r() * 50 * BYTES_PER_MB),
           changedOnDisk: lifecycle === "sleeping" && r() < 0.3,
+          missing: r() < 0.25,
         });
       });
       const policy: LifecyclePolicy = {
@@ -578,6 +703,17 @@ describe("planLifecycle: property", () => {
         expect(c.busy, ctx).toBe(false);
         if (a.verb !== "wake") expect(c.pinned, ctx).toBe(false);
         expect(rejection(a, c), `${ctx} ${a.verb} ${a.projectName}`).toBeNull();
+        // #616: a folder-missing archive only for a missing root, and in
+        // auto only past the grace (sleep_after_days, else archive_after_days).
+        if (a.reason === "folder-missing") {
+          expect(c.missing, ctx).toBe(true);
+          if (policy.mode === "auto") {
+            const graceDays =
+              policy.sleepAfterDays > 0 ? policy.sleepAfterDays : policy.archiveAfterDays;
+            expect(graceDays, ctx).toBeGreaterThan(0);
+            expect(a.idleDays, ctx).toBeGreaterThanOrEqual(graceDays);
+          }
+        }
       }
       if (p.budgetBytes !== null) {
         expect(p.overBudget, ctx).toBe(p.projectedBytes > p.budgetBytes);

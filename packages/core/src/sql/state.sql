@@ -737,6 +737,14 @@ DELETE FROM file_enrichments WHERE file_id = ?;
 DELETE FROM file_enrichments
 WHERE file_id IN (SELECT file_id FROM files WHERE project_id = ?);
 
+-- :name delete_failed_file_enrichments_for_project
+-- #616: `failed` enrichments of one project. Run for projects whose root
+-- folder is missing, where every task failed with ENOENT; the backfill
+-- re-enqueues those files once the folder is back.
+DELETE FROM file_enrichments
+WHERE status = 'failed'
+  AND file_id IN (SELECT file_id FROM files WHERE project_id = ?);
+
 -- :name delete_orphan_file_enrichments
 -- Self-heal for installs that predate #583, where file/project deletes
 -- left enrichment rows behind. Run from StateStore.maintain().

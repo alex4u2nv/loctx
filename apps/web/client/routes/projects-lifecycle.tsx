@@ -13,6 +13,7 @@ import type {
   InactiveRow,
   LifecycleSummary,
   OrphanRow,
+  PlanReasonView,
   ProjectLifecycleView,
   ProjectsRow,
 } from "@shared/contracts";
@@ -68,7 +69,13 @@ function hasData(row: AnyLifecycleRow): boolean {
 }
 
 function optedIn(row: AnyLifecycleRow): boolean {
+  if ("optedIn" in row) return row.optedIn; // orphan (#616)
   return !("known" in row);
+}
+
+/** #616: an orphan whose recorded folder is gone. */
+export function folderMissing(row: AnyLifecycleRow): boolean {
+  return "rootExists" in row && !row.rootExists;
 }
 
 function targetOf(row: AnyLifecycleRow): LifecycleTarget {
@@ -79,7 +86,8 @@ function targetOf(row: AnyLifecycleRow): LifecycleTarget {
  * Overflow items for the lifecycle transitions the row's state allows
  * (R8): awake + opted in → sleep; sleeping → wake; awake or sleeping
  * with data → archive; archived → restore; any recorded row → pin or
- * unpin. Everything disabled while an op is in flight.
+ * unpin. Everything disabled while an op is in flight. A missing folder
+ * (#616) never offers sleep: it frees nothing.
  */
 export function lifecycleMenuItems(
   row: AnyLifecycleRow,
@@ -91,7 +99,7 @@ export function lifecycleMenuItems(
   const disabled = busy || lc.op !== null;
   const t = targetOf(row);
   const items: OverflowItem[] = [];
-  if (lc.state === "awake" && optedIn(row)) {
+  if (lc.state === "awake" && optedIn(row) && !folderMissing(row)) {
     items.push({ label: "sleep", icon: "sleep", disabled, onSelect: () => void h.sleep(t) });
   }
   if (lc.state === "sleeping" && optedIn(row)) {
@@ -167,6 +175,12 @@ export function LifecyclePolicyLine({ summary }: { summary: LifecycleSummary | u
   );
 }
 
+/** Tooltip of a suggestion button for the reasons that are not plain idleness. */
+const SUGGESTION_TITLE: Partial<Record<PlanReasonView, (idleDays: number) => string>> = {
+  "changed-on-disk": () => "changed on disk since it fell asleep",
+  "folder-missing": (d) => `folder missing; idle ${d} d. Archive keeps the index in one file.`,
+};
+
 const VERB_HANDLER = {
   sleep: "sleep",
   wake: "wake",
@@ -211,9 +225,7 @@ export function LifecycleSuggestions({
                 icon={s.verb === "wake" ? "play" : s.verb}
                 label={`${s.verb} ${row.name}`}
                 title={
-                  s.reason === "changed-on-disk"
-                    ? "changed on disk since it fell asleep"
-                    : `idle ${s.idleDays} d (${s.reason})`
+                  SUGGESTION_TITLE[s.reason]?.(s.idleDays) ?? `idle ${s.idleDays} d (${s.reason})`
                 }
                 onClick={() => void handlers[VERB_HANDLER[s.verb]](targetOf(row))}
               />

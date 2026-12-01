@@ -59,6 +59,8 @@ export interface ArchiveStepDeps {
   readonly clock: () => Date;
   readonly log: (line: string) => void;
   readonly freeBytes: (dir: string) => number;
+  /** #616: a fallback re-index needs the project's folder. */
+  readonly rootExists: (path: string) => boolean;
   readonly afterStep: (verb: LifecycleVerb, step: string) => void;
 }
 
@@ -483,6 +485,10 @@ export class ArchiveSteps {
    * R8 fallback: discard the archive, mark the project awake with a
    * pending rebuild (so an interrupted re-index resumes at boot), and let
    * the caller's reconcile index every file from disk.
+   *
+   * #616: with the folder missing there is nothing to re-index from, so
+   * an archive that still exists is kept and the restore refused
+   * (`wrong_state`) instead of discarding the only copy of the index.
    */
   private async fallback(
     rec: ProjectRecord,
@@ -491,6 +497,13 @@ export class ArchiveSteps {
   ): Promise<RestoreOutcome> {
     const { state, vectors, paths } = this.deps;
     const files = archivePathsFor(paths, rec.id);
+    if (reason !== "missing" && !this.deps.rootExists(rec.root)) {
+      await this.rollbackRestore(rec.id);
+      throw new LifecycleError(
+        "wrong_state",
+        `the archive of ${rec.name} cannot be restored (${reason}: ${message}) and its folder is missing, so there is nothing to re-index from; the archive is kept`,
+      );
+    }
     state.archive.detachArchive();
     rmSync(files.payloadTmp, { force: true });
     await vectors.deleteProjectChunks(rec.id);

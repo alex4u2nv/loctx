@@ -64,6 +64,7 @@ import {
 } from "./analyzers/semantic-duplicates.js";
 import type { Config } from "./config.js";
 import { DEFAULT_PROJECT_MARKERS, type MarkerSpec, WorkspaceDiscovery } from "./discovery.js";
+import { isDirectory } from "./discovery-inventory.js";
 import {
   type EmbeddingProvider,
   FakeEmbeddingProvider,
@@ -113,33 +114,58 @@ export interface BackfillOptions {
   readonly projectIds?: ReadonlyArray<ProjectId>;
 }
 
+/** What a backfill walks, and the projects it leaves out because their folder is gone (#616). */
+export interface BackfillScope {
+  /** Opted in, awake, root present, in `projectIds` when given. */
+  readonly targets: ReadonlyArray<ProjectRecord>;
+  /** Opted in and awake but the root is not an existing directory: skipped. */
+  readonly skipped: ReadonlyArray<ProjectRecord>;
+  /** Every recorded project in scope whose root is missing, opted in or not. */
+  readonly missing: ReadonlyArray<ProjectRecord>;
+}
+
 /**
- * Projects analyzer backfill walks (#593 R12): opted in, awake, and in
- * `projectIds` when given. Sleeping and deactivated projects get no
- * background work.
+ * Split the recorded projects for a backfill (#593 R12, #616). Sleeping
+ * and deactivated projects get no background work; neither does a
+ * project whose root folder is missing, where every analyzer task would
+ * fail with ENOENT. One stat per recorded project in scope.
  */
+export function backfillScope(
+  state: Pick<StateStore, "listProjects">,
+  projectIds?: ReadonlyArray<ProjectId>,
+  rootExists: (path: string) => boolean = isDirectory,
+): BackfillScope {
+  const inScope = state
+    .listProjects()
+    .filter((p) => projectIds === undefined || projectIds.includes(p.id));
+  const missingIds = new Set(inScope.filter((p) => !rootExists(p.root)).map((p) => p.id));
+  const wanted = inScope.filter((p) => p.active && p.lifecycle === "awake");
+  return Object.freeze({
+    targets: Object.freeze(wanted.filter((p) => !missingIds.has(p.id))),
+    skipped: Object.freeze(wanted.filter((p) => missingIds.has(p.id))),
+    missing: Object.freeze(inScope.filter((p) => missingIds.has(p.id))),
+  });
+}
+
+/** Projects analyzer backfill walks: {@link backfillScope}'s targets. */
 export function backfillProjects(
   state: Pick<StateStore, "listProjects">,
   projectIds?: ReadonlyArray<ProjectId>,
+  rootExists: (path: string) => boolean = isDirectory,
 ): ReadonlyArray<ProjectRecord> {
-  return state
-    .listProjects()
-    .filter(
-      (p) =>
-        p.active &&
-        p.lifecycle === "awake" &&
-        (projectIds === undefined || projectIds.includes(p.id)),
-    );
+  return backfillScope(state, projectIds, rootExists).targets;
 }
 
 /**
  * Boot-time code-health backfill (#health, #593 R12): opted-in, awake
- * projects with no snapshot, or one from an older HEALTH_VERSION.
+ * projects with their folder present (#616) and no snapshot, or one
+ * from an older HEALTH_VERSION.
  */
 export function healthBackfillTargets(
   state: Pick<StateStore, "listProjects" | "listProjectHealth">,
+  rootExists: (path: string) => boolean = isDirectory,
 ): ReadonlyArray<Project> {
-  return backfillProjects(state)
+  return backfillProjects(state, undefined, rootExists)
     .filter((p) => {
       const latest = state.listProjectHealth(p.id, 1)[0];
       return latest === undefined || latest.version !== HEALTH_VERSION;
@@ -846,6 +872,23 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
     tools,
     backgroundGate,
     backfillAnalyzers: async (targets?: ReadonlyArray<string>, options?: BackfillOptions) => {
+      const scope = backfillScope(state, options?.projectIds);
+      // #616: a missing folder gets no tasks, and the `failed` rows its
+      // earlier tasks left (ENOENT) go, so existing installs recover at
+      // the next boot and the files are re-enqueued once the folder is
+      // back. Before the backgroundEnabled check: cleanup is not analysis.
+      const cleared = scope.missing.reduce(
+        (n, p) => n + state.deleteFailedEnrichmentsForProject(p.id),
+        0,
+      );
+      if (scope.skipped.length > 0 || cleared > 0) {
+        console.error(
+          `[loctx analyzers] backfill skipped ${scope.skipped.length} project(s) whose folder is missing` +
+            (cleared > 0
+              ? `; removed ${cleared} failed enrichment row(s) under missing folders`
+              : ""),
+        );
+      }
       if (!config.analyzers.backgroundEnabled) return { enqueued: 0 };
       const background = options?.background === true;
       // Settle a power probe first so the queue's first drain does not
@@ -866,7 +909,7 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
         }),
       );
       let enqueued = 0;
-      for (const proj of backfillProjects(state, options?.projectIds)) {
+      for (const proj of scope.targets) {
         const project: Project = { id: proj.id, name: proj.name, root: proj.root };
         for (const a of wanted) {
           const command = a.command(config);

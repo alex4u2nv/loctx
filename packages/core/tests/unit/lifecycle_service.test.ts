@@ -106,6 +106,9 @@ function harness(
       return { enqueued: 0 };
     },
     log: (line) => logs.push(line),
+    // The roots here are synthetic (`/w/...`); the missing-folder path
+    // (#616) has its own tests on a real runtime (lifecycle_archive_e2e).
+    rootExists: () => true,
   };
   return { lifecycle: new ProjectLifecycle(deps), reconcileCalls, backfillCalls, logs };
 }

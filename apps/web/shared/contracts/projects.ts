@@ -18,6 +18,14 @@ export type LifecycleVerbView = "sleep" | "wake" | "archive" | "restore";
 
 export type LifecycleModeView = "off" | "suggest" | "auto";
 
+/** Mirrors core's `PlanReason` (#595; `folder-missing` #616). */
+export type PlanReasonView =
+  | "idle"
+  | "idle-inactive"
+  | "budget"
+  | "changed-on-disk"
+  | "folder-missing";
+
 /** What the lifecycle system has recorded for a project (#592; #596 extends it). */
 export interface ProjectLifecycleView {
   readonly state: LifecycleState;
@@ -40,7 +48,7 @@ export interface ProjectLifecycleView {
   /** The scheduler's planned action for this project, while it still applies. */
   readonly suggestion: {
     readonly verb: "wake" | "sleep" | "archive";
-    readonly reason: "idle" | "idle-inactive" | "budget" | "changed-on-disk";
+    readonly reason: PlanReasonView;
     readonly idleDays: number;
   } | null;
   /** Outcome of the last transition since the daemon started; null before one. */
@@ -92,7 +100,7 @@ export interface LifecyclePlanView {
     readonly verb: "wake" | "sleep" | "archive";
     readonly projectId: string;
     readonly projectName: string;
-    readonly reason: "idle" | "idle-inactive" | "budget" | "changed-on-disk";
+    readonly reason: PlanReasonView;
     readonly idleDays: number;
     readonly freesBytes: number;
   }>;
@@ -250,7 +258,10 @@ export interface RebuildProgress {
 
 export interface OrphanRow extends ProjectsRow {
   readonly reason: string;
+  /** False when the recorded root is gone: the "folder missing" marker (#616). */
   readonly rootExists: boolean;
+  /** `projects.active` of the record (#616): an orphan may have been deactivated first. */
+  readonly optedIn: boolean;
 }
 
 /**

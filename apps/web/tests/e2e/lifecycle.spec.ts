@@ -133,3 +133,76 @@ test("the policy line links to the Config page's lifecycle section", async ({ pa
   await expect(page).toHaveURL(/\/config#cfg-lifecycle$/);
   await expect(page.locator("#cfg-lifecycle")).toBeInViewport();
 });
+
+// ---- #616: an orphan whose folder was deleted ("drifter") ---------------
+
+interface OrphanRowView {
+  readonly name: string;
+  readonly chunks: number;
+  readonly rootExists: boolean;
+  readonly lifecycle: {
+    readonly state: string;
+    readonly suggestion: { readonly verb: string; readonly reason: string } | null;
+    readonly lastResult: {
+      readonly ok: boolean;
+      readonly verb: string;
+      readonly reindexed: number | null;
+      readonly warnings?: ReadonlyArray<string>;
+    } | null;
+  } | null;
+}
+
+async function drifterRow(request: APIRequestContext): Promise<OrphanRowView> {
+  const res = await request.get("/api/projects");
+  expect(res.ok()).toBe(true);
+  const body = (await res.json()) as { orphaned: OrphanRowView[] };
+  const found = body.orphaned.find((r) => r.name === "drifter");
+  if (found === undefined) throw new Error("drifter is not listed as orphaned");
+  return found;
+}
+
+function drifter(page: Page): Locator {
+  return page.getByRole("row").filter({ hasText: "drifter" }).first();
+}
+
+test("a missing folder: marker, archive suggestion, archive then restore from the index", async ({
+  page,
+  request,
+}) => {
+  const listed = await drifterRow(request);
+  expect(listed.rootExists).toBe(false);
+  await expect
+    .poll(async () => (await drifterRow(request)).lifecycle?.suggestion, { timeout: 10_000 })
+    .toEqual(expect.objectContaining({ verb: "archive", reason: "folder-missing" }));
+
+  await page.goto("/projects");
+  await expect(drifter(page).getByTestId("folder-missing")).toHaveText("folder missing");
+  await expect(page.getByRole("button", { name: "archive drifter" })).toBeVisible();
+  // Sleeping a missing folder frees nothing: not offered.
+  await drifter(page).getByRole("button", { name: "more actions" }).click();
+  await expect(page.getByRole("menuitem", { name: "sleep", exact: true })).toHaveCount(0);
+  await page.getByRole("menuitem", { name: "archive", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Archive" }).click();
+
+  await expect(drifter(page).locator(".dot").getByText("archived", { exact: true })).toBeVisible({
+    timeout: 15_000,
+  });
+  // Archived: the suggestion is gone.
+  await expect(page.getByRole("button", { name: "archive drifter" })).toHaveCount(0);
+
+  await drifter(page).getByRole("button", { name: "more actions" }).click();
+  await page.getByRole("menuitem", { name: "restore", exact: true }).click();
+  await expect
+    .poll(async () => (await drifterRow(request)).lifecycle?.state, { timeout: 15_000 })
+    .toBe("awake");
+  const restored = await drifterRow(request);
+  expect(restored.chunks).toBeGreaterThan(0);
+  expect(restored.lifecycle?.lastResult).toMatchObject({
+    ok: true,
+    verb: "restore",
+    reindexed: null,
+  });
+  expect(restored.lifecycle?.lastResult?.warnings?.[0]).toMatch(/^folder missing: /);
+  await expect(drifter(page).getByTestId("folder-missing")).toBeVisible();
+});

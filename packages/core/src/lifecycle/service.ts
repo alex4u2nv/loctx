@@ -17,6 +17,7 @@
  */
 
 import { statSync } from "node:fs";
+import { isDirectory } from "../discovery-inventory.js";
 import { AsyncMutex } from "../indexing/concurrency.js";
 import type { Reconciler } from "../indexing/reconciler.js";
 import type { EmbeddingIdentity, Project, ProjectId } from "../models.js";
@@ -77,8 +78,14 @@ export interface LifecycleDeps {
   readonly log?: (line: string) => void;
   /** Free bytes on the volume holding `dir`; defaults to statfs (R11). */
   readonly freeBytes?: (dir: string) => number;
+  /** #616: whether a project root is an existing directory; defaults to a stat. */
+  readonly rootExists?: (path: string) => boolean;
   readonly testHooks?: LifecycleTestHooks;
 }
+
+/** #616: the warning a wake or restore of a missing-root project carries. */
+export const MISSING_ROOT_WARNING =
+  "folder missing: watcher, reconcile and analyzer backfill skipped; they run once the folder is back";
 
 /** `"sleep"` is short and never listed by `inflight()`, but still guards against a concurrent wake. */
 type OpKey = LifecycleOp | "sleep";
@@ -117,6 +124,7 @@ export class ProjectLifecycle {
   private readonly results = new Map<ProjectId, LifecycleResult | LifecycleFailure>();
   private readonly clock: () => Date;
   private readonly log: (line: string) => void;
+  private readonly rootExists: (path: string) => boolean;
   /** One archive or restore at a time per daemon (R12). */
   private readonly heavy = new AsyncMutex();
   private readonly steps: ArchiveSteps;
@@ -128,6 +136,7 @@ export class ProjectLifecycle {
   constructor(private readonly deps: LifecycleDeps) {
     this.clock = deps.clock ?? (() => new Date());
     this.log = deps.log ?? ((line) => console.error(line));
+    this.rootExists = deps.rootExists ?? isDirectory;
     this.steps = new ArchiveSteps({
       state: deps.state,
       vectors: deps.vectors,
@@ -141,6 +150,7 @@ export class ProjectLifecycle {
       clock: this.clock,
       log: this.log,
       freeBytes: deps.freeBytes ?? freeDiskBytes,
+      rootExists: this.rootExists,
       afterStep: (verb, step) => deps.testHooks?.afterStep?.(verb, step),
     });
   }
@@ -194,7 +204,7 @@ export class ProjectLifecycle {
       return this.run(id, "waking", reason, async (startedAt) => {
         this.deps.state.setProjectLifecycle(id, "awake", this.clock()); // W1
         const warnings: string[] = [];
-        const reindexed = await this.catchUp(project, warnings); // W2..W4
+        const reindexed = await this.catchUpIfPresent(project, warnings); // W2..W4
         return this.result(id, "wake", "sleeping", "awake", reason, startedAt, reindexed, warnings);
       });
     });
@@ -454,6 +464,7 @@ export class ProjectLifecycle {
       .then(
         (result) => {
           this.results.set(id, result);
+          this.logTransition(result);
           return result;
         },
         (err: unknown) => {
@@ -477,6 +488,17 @@ export class ProjectLifecycle {
     return promise;
   }
 
+  /** One daemon line per transition performed: `[loctx lifecycle] archive app: awake → archived in 2.1s (user)`. */
+  private logTransition(r: LifecycleResult): void {
+    const name = this.deps.state.getProjectRecord(r.projectId)?.name ?? r.projectId;
+    const ms = Date.parse(r.finishedAt) - Date.parse(r.startedAt);
+    const took = Number.isFinite(ms) ? `${(Math.max(0, ms) / 1000).toFixed(1)}s` : "?s";
+    const fallback = r.fallback !== null ? `, archive not used (${r.fallback})` : "";
+    this.log(
+      `[loctx lifecycle] ${r.verb} ${name}: ${r.from} → ${r.to} in ${took} (${r.reason}${fallback})`,
+    );
+  }
+
   /**
    * The steps after a project becomes awake (wake W2..W4, restore R9):
    * attach a watcher (a failure is a warning), run one stat-trusting
@@ -496,10 +518,23 @@ export class ProjectLifecycle {
     return summary?.reindexed ?? null;
   }
 
+  /**
+   * #616: {@link catchUp} only when the root is an existing directory.
+   * With the folder gone, a reconcile would prune every restored file
+   * (its pre-prune deletes each row whose file is not on disk), a
+   * watcher has nothing to watch and every analyzer task would fail
+   * with ENOENT; the project stays awake on its index alone.
+   */
+  private async catchUpIfPresent(project: Project, warnings: string[]): Promise<number | null> {
+    if (this.rootExists(project.root)) return this.catchUp(project, warnings);
+    warnings.push(MISSING_ROOT_WARNING);
+    return null;
+  }
+
   /** R9: after the commit a catch-up failure is a warning; the project stays awake. */
   private async catchUpAfterRestore(project: Project, warnings: string[]): Promise<number | null> {
     try {
-      return await this.catchUp(project, warnings);
+      return await this.catchUpIfPresent(project, warnings);
     } catch (err) {
       warnings.push(`reconcile after restore: ${errorMessage(err)}`);
       this.log(`[loctx lifecycle] reconcile after restoring ${project.name}: ${errorMessage(err)}`);

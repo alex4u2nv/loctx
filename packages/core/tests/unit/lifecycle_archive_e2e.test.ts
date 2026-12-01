@@ -12,12 +12,13 @@
  * table with the FTS5 'delete' command keeps those statistics exact.
  */
 
-import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildRuntime, type Runtime } from "../../src/container.js";
-import { ProjectLifecycle } from "../../src/lifecycle/service.js";
+import { archivePathsFor } from "../../src/lifecycle/archive.js";
+import { MISSING_ROOT_WARNING, ProjectLifecycle } from "../../src/lifecycle/service.js";
 import { NO_WATCHERS } from "../../src/lifecycle/types.js";
 import type { Project } from "../../src/models.js";
 import { type SearchResponse, WorkspaceSearcher } from "../../src/retrieval/searcher.js";
@@ -223,5 +224,136 @@ describe("archive → restore round trip on a real runtime (#594 R6)", () => {
       path: project.root,
     });
     expect(gone.results.map((x) => x.relPath)).not.toContain("docs/cache.md");
+  }, 60_000);
+});
+
+describe("archive → restore with the project folder missing (#616 R6)", () => {
+  const counts = async () => {
+    const rows = runtime.state.countProjectRows(project.id);
+    const enrichments = (
+      rawState()
+        .prepare(
+          "SELECT COUNT(*) AS n FROM file_enrichments e JOIN files f USING (file_id) WHERE f.project_id = ?",
+        )
+        .get(project.id) as { n: number }
+    ).n;
+    return {
+      files: rows.files,
+      chunks: rows.chunks,
+      enrichments,
+      vectors: await runtime.vectors.countProjectVectors(project.id),
+    };
+  };
+
+  it("keeps every file, chunk, enrichment and vector; no reconcile, no re-embed, same hits", async () => {
+    // Two enrichment rows to carry through the round trip.
+    const [a, b] = runtime.state.listFiles(project.id);
+    if (a === undefined || b === undefined) throw new Error("fixture has no files");
+    for (const [f, status] of [
+      [a, "complete"],
+      [b, "failed"],
+    ] as const) {
+      runtime.state.upsertFileEnrichment({
+        fileId: f.fileId,
+        analyzer: "lizard",
+        analyzerVersion: 1,
+        contentSha: f.contentSha,
+        status,
+      });
+    }
+    const before = await counts();
+    expect(before).toMatchObject({ files: 32, enrichments: 2 });
+    expect(before.chunks).toBeGreaterThan(0);
+    const hitsBefore = await runQueries();
+
+    rmSync(project.root, { recursive: true, force: true });
+    const reconcile = vi.spyOn(runtime.reconciler, "reconcileAll");
+    const backfill = vi.fn(runtime.backfillAnalyzers);
+    const logs: string[] = [];
+    const missingAware = new ProjectLifecycle({
+      state: runtime.state,
+      vectors: runtime.vectors,
+      reconciler: runtime.reconciler,
+      identity: runtime.embeddings.identity,
+      paths: runtime.config.paths,
+      watchers: NO_WATCHERS,
+      backfillAnalyzers: backfill,
+      log: (line) => logs.push(line),
+    });
+
+    const archived = await missingAware.archive(project.id, { reason: "user" });
+    expect(archived).toMatchObject({ from: "awake", to: "archived" });
+    expect(await counts()).toEqual({ files: 0, chunks: 0, enrichments: 0, vectors: 0 });
+
+    const restored = await missingAware.restore(project.id, { reason: "user" });
+    expect(restored).toMatchObject({ to: "awake", fallback: null, reindexed: null });
+    expect(restored.warnings).toEqual([MISSING_ROOT_WARNING]);
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(backfill).not.toHaveBeenCalled();
+    expect(embedded).toEqual([]);
+    expect(await counts()).toEqual(before);
+    // Scoped and unscoped queries still find the same hits from the index alone.
+    expect((await runQueries()).map((r) => r.results)).toEqual(hitsBefore.map((r) => r.results));
+    // One line per transition, with name, states and duration.
+    expect(logs.filter((l) => l.startsWith("[loctx lifecycle] "))).toEqual([
+      expect.stringMatching(
+        /^\[loctx lifecycle\] archive demo: awake → archived in \d+\.\ds \(user\)$/,
+      ),
+      expect.stringMatching(
+        /^\[loctx lifecycle\] restore demo: archived → awake in \d+\.\ds \(user\)$/,
+      ),
+    ]);
+  }, 60_000);
+
+  it("a sleeping project with its folder gone wakes without reconcile, watcher or backfill", async () => {
+    runtime.state.setProjectLifecycle(project.id, "sleeping", new Date());
+    rmSync(project.root, { recursive: true, force: true });
+    const reconcile = vi.spyOn(runtime.reconciler, "reconcileAll");
+    const attach = vi.fn(async () => undefined);
+    const backfill = vi.fn(runtime.backfillAnalyzers);
+    const svc = new ProjectLifecycle({
+      state: runtime.state,
+      vectors: runtime.vectors,
+      reconciler: runtime.reconciler,
+      identity: runtime.embeddings.identity,
+      paths: runtime.config.paths,
+      watchers: { attach, detach: async () => undefined },
+      backfillAnalyzers: backfill,
+      log: () => undefined,
+    });
+    const before = await counts();
+    const woke = await svc.wake(project.id, { reason: "user" });
+    expect(woke).toMatchObject({ from: "sleeping", to: "awake", reindexed: null });
+    expect(woke.warnings).toEqual([MISSING_ROOT_WARNING]);
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(attach).not.toHaveBeenCalled();
+    expect(backfill).not.toHaveBeenCalled();
+    expect(await counts()).toEqual(before);
+  }, 60_000);
+
+  it("an unusable archive is kept, not discarded, when there is no folder to re-index from", async () => {
+    await lifecycle.archive(project.id, { reason: "user" });
+    rmSync(project.root, { recursive: true, force: true });
+    const svc = new ProjectLifecycle({
+      state: runtime.state,
+      vectors: runtime.vectors,
+      reconciler: runtime.reconciler,
+      // Another model: restore would fall back to a re-index from disk.
+      identity: { ...runtime.embeddings.identity, model: "another-model" },
+      paths: runtime.config.paths,
+      watchers: NO_WATCHERS,
+      backfillAnalyzers: runtime.backfillAnalyzers,
+      log: () => undefined,
+    });
+    await expect(svc.restore(project.id, { reason: "user" })).rejects.toMatchObject({
+      code: "wrong_state",
+    });
+    const rec = runtime.state.getProjectRecord(project.id);
+    expect(rec).toMatchObject({ lifecycle: "archived", lifecycleOp: null });
+    expect(existsSync(archivePathsFor(runtime.config.paths, project.id).archive)).toBe(true);
+    // With the original identity it still restores in full.
+    const restored = await lifecycle.restore(project.id, { reason: "user" });
+    expect(restored.fallback).toBeNull();
+    expect(runtime.state.countProjectRows(project.id).files).toBe(32);
   }, 60_000);
 });

@@ -124,7 +124,7 @@ export function inventoryProjects(
   const orphaned: OrphanedProject[] = recorded
     .filter((r) => !discoveredIds.has(r.id))
     .map((r) => {
-      const rootExists = isDir(r.root);
+      const rootExists = isDirectory(r.root);
       return {
         project: { id: r.id, name: r.name, root: r.root },
         lastIndexedAt: r.lastIndexedAt,
@@ -143,8 +143,12 @@ export function inventoryProjects(
   });
 }
 
-/** True when the path exists and is a directory (races tolerated). */
-function isDir(path: string): boolean {
+/**
+ * True when the path exists and is a directory (races tolerated). A
+ * recorded project whose root fails this is "missing" (#616): backfills
+ * skip it, the planner archives it, restore does not reconcile it.
+ */
+export function isDirectory(path: string): boolean {
   try {
     return statSync(path).isDirectory();
   } catch {

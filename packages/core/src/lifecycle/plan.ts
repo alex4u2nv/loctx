@@ -47,6 +47,12 @@ export interface PlanCandidate {
   readonly indexBytes: number;
   /** R9: `.git/index` or root mtime newer than `lifecycleChangedAt`; false unless sleeping. */
   readonly changedOnDisk: boolean;
+  /**
+   * #616: the recorded root is not an existing directory (an orphan whose
+   * folder was deleted, moved or sits on an unmounted volume). Never
+   * slept or woken; archived after the grace in `Thresholds.missingMs`.
+   */
+  readonly missing: boolean;
 }
 
 export interface LifecyclePlanInput {
@@ -57,7 +63,7 @@ export interface LifecyclePlanInput {
   readonly footprintBytes: number;
 }
 
-export type PlanReason = "idle" | "idle-inactive" | "budget" | "changed-on-disk";
+export type PlanReason = "idle" | "idle-inactive" | "budget" | "changed-on-disk" | "folder-missing";
 
 export type PlanVerb = "wake" | "sleep" | "archive";
 
@@ -95,6 +101,20 @@ export const BYTES_PER_MB = 1024 * 1024;
 export interface Thresholds {
   readonly sleepMs: number;
   readonly archiveMs: number;
+  /**
+   * #616: idle time before a missing-root project is archived; null for
+   * never. `suggest` suggests at once (0); `auto` waits
+   * `sleep_after_days`, else `archive_after_days` (the grace for an
+   * unmounted volume or a move in progress), never when both are 0.
+   */
+  readonly missingMs: number | null;
+}
+
+/** #616 grace for a missing root (see {@link Thresholds.missingMs}). */
+function missingGraceMs(mode: LifecycleMode, sleepMs: number, rawArchiveMs: number): number | null {
+  if (mode === "suggest") return 0;
+  if (sleepMs > 0) return sleepMs;
+  return rawArchiveMs > 0 ? rawArchiveMs : null;
 }
 
 export function thresholdsOf(policy: LifecyclePolicy): Thresholds {
@@ -102,7 +122,7 @@ export function thresholdsOf(policy: LifecyclePolicy): Thresholds {
   const rawArchiveMs = Math.max(0, policy.archiveAfterDays) * DAY_MS;
   const archiveMs =
     sleepMs > 0 && rawArchiveMs > 0 ? Math.max(rawArchiveMs, sleepMs) : rawArchiveMs;
-  return { sleepMs, archiveMs };
+  return { sleepMs, archiveMs, missingMs: missingGraceMs(policy.mode, sleepMs, rawArchiveMs) };
 }
 
 /**
@@ -125,23 +145,32 @@ export function freesBytesOf(c: Pick<PlanCandidate, "indexBytes">): number {
   return Math.round(Math.max(0, c.indexBytes) * (1 - ARCHIVE_SIZE_RATIO));
 }
 
+type Rule = { readonly verb: PlanVerb; readonly reason: PlanReason } | null;
+
+/**
+ * #616: a missing root is archived once idle for the grace, opted in or
+ * not, without the sleeping stage (sleeping it frees nothing).
+ */
+function missingRule(c: PlanCandidate, t: Thresholds, idleMs: number): Rule {
+  if (c.lifecycle === "archived" || !c.hasData || t.missingMs === null) return null;
+  return idleMs >= t.missingMs ? { verb: "archive", reason: "folder-missing" } : null;
+}
+
 /**
  * The age rules a..e of the spec, first match wins; null for no action.
  * Busy candidates are excluded by the caller (and by this function, so
- * the executor's re-check can reuse it).
+ * the executor's re-check can reuse it). A missing root (#616) gets only
+ * its own archive rule after the pin check.
  */
-export function ruleFor(
-  c: PlanCandidate,
-  t: Thresholds,
-  idleMs: number,
-): { readonly verb: PlanVerb; readonly reason: PlanReason } | null {
+export function ruleFor(c: PlanCandidate, t: Thresholds, idleMs: number): Rule {
   if (c.busy) return null;
   // a: a sleeping project changed on disk wakes, pinned or not (R9).
-  if (c.optedIn && c.lifecycle === "sleeping" && c.changedOnDisk) {
+  if (!c.missing && c.optedIn && c.lifecycle === "sleeping" && c.changedOnDisk) {
     return { verb: "wake", reason: "changed-on-disk" };
   }
   // b: a pin exempts from automatic sleep and archive.
   if (c.pinned) return null;
+  if (c.missing) return missingRule(c, t, idleMs);
   // c: opted-in, idle past the (effective) archive threshold.
   if (
     c.optedIn &&

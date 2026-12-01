@@ -9,6 +9,8 @@
  * so. The long verbs wait for the daemon's result unless `--no-wait`.
  */
 
+import { existsSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   buildPlanInput,
   DAY_MS,
@@ -16,6 +18,7 @@ import {
   DaemonHttpError,
   idleMsOf,
   type LifecyclePlan,
+  makeProject,
   type Project,
   type ProjectRecord,
   planLifecycle,
@@ -52,7 +55,34 @@ interface Accepted {
   readonly acceptedAt: string;
 }
 
+/**
+ * A path that no longer exists, canonicalized like a recorded root: the
+ * nearest existing ancestor realpath'd (macOS `/var` → `/private/var`),
+ * the vanished tail appended. `makeProject` alone falls back to plain
+ * `resolve` here, which gives another project id.
+ */
+function canonicalGone(path: string): string {
+  const tail: string[] = [];
+  let dir = resolve(path);
+  while (!existsSync(dir) && dirname(dir) !== dir) {
+    tail.unshift(basename(dir));
+    dir = dirname(dir);
+  }
+  try {
+    return join(realpathSync(dir), ...tail);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/**
+ * PATH → project. A path that no longer exists (#616) is taken as a
+ * recorded project's root as-is: the marker walk would find nothing
+ * there, or worse a parent project. The daemon or state then answers
+ * `not_found` when no project was recorded at that root.
+ */
 function projectOrFail(verb: string, path: string | undefined): Project {
+  if (path !== undefined && !existsSync(resolve(path))) return makeProject(canonicalGone(path));
   const project = resolveCommandPath(path);
   if (project === null) noProjectMarkerError(verb, path);
   return project;
@@ -276,6 +306,8 @@ interface ProjectLine {
   readonly name: string;
   readonly root: string;
   readonly optedIn: boolean;
+  /** #616: the recorded root is not an existing directory. */
+  readonly missing: boolean;
   readonly state: string;
   readonly op: string | null;
   readonly pinned: boolean;
@@ -297,8 +329,14 @@ function idleDays(lastActivityAt: string | null, changedAt: string | null, now: 
 
 function printReport(report: LifecycleReport): void {
   const header = ["project", "state", "pin", "idle", "archive", "suggestion"];
+  const marks = (p: ProjectLine): string => {
+    const m = [p.optedIn ? null : "inactive", p.missing ? "folder missing" : null].filter(
+      (s): s is string => s !== null,
+    );
+    return m.length > 0 ? `${p.name} (${m.join(", ")})` : p.name;
+  };
   const rows = report.projects.map((p) => [
-    p.optedIn ? p.name : `${p.name} (inactive)`,
+    marks(p),
     p.op !== null ? `${p.state} (${p.op})` : p.state,
     p.pinned ? "pinned" : "",
     `${p.idleDays} d`,
@@ -330,6 +368,9 @@ interface DaemonProjectsRow {
   readonly name: string;
   readonly root: string;
   readonly lifecycle: LifecycleRowView | null;
+  /** Orphan rows only (#616). */
+  readonly rootExists?: boolean;
+  readonly optedIn?: boolean;
 }
 
 async function reportViaDaemon(client: DaemonClient): Promise<LifecycleReport> {
@@ -338,6 +379,7 @@ async function reportViaDaemon(client: DaemonClient): Promise<LifecycleReport> {
     client.get<{
       active: ReadonlyArray<DaemonProjectsRow>;
       inactive: ReadonlyArray<DaemonProjectsRow>;
+      orphaned?: ReadonlyArray<DaemonProjectsRow>;
     }>("/api/projects"),
   ]);
   const now = new Date();
@@ -350,6 +392,7 @@ async function reportViaDaemon(client: DaemonClient): Promise<LifecycleReport> {
         name: r.name,
         root: r.root,
         optedIn,
+        missing: r.rootExists === false,
         state: l.state,
         op: l.op,
         pinned: l.pinned,
@@ -367,6 +410,8 @@ async function reportViaDaemon(client: DaemonClient): Promise<LifecycleReport> {
     projects: [
       ...projects.active.flatMap((r) => line(r, true)),
       ...projects.inactive.flatMap((r) => line(r, false)),
+      // Orphans (#616); an older daemon sends no `optedIn`.
+      ...(projects.orphaned ?? []).flatMap((r) => line(r, r.optedIn ?? true)),
     ],
   };
 }
@@ -403,6 +448,7 @@ function reportLocally(runtime: StateRuntime): LifecycleReport {
         name: rec.name,
         root: rec.root,
         optedIn: rec.active,
+        missing: c.missing,
         state: rec.lifecycle,
         op: rec.lifecycleOp,
         pinned: rec.pinned,

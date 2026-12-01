@@ -259,6 +259,32 @@
   change: `quality/long-params` now uses lizard's parameter counts and
   `quality/deep-nesting` can escalate to a warning on high cyclomatic
   complexity.
+- Projects whose folder was deleted, moved or sits on an unmounted
+  volume are handled by the lifecycle and the analyzers (#616). The
+  analyzer and code-health backfills skip them, so a boot no longer
+  enqueues tasks that fail with `ENOENT`, and logs one line with the
+  number of projects skipped. The same pass deletes the `failed`
+  enrichment rows such projects already hold, so existing installs
+  recover at the next start without a rebuild; the files are analyzed
+  again once the folder is back. The lifecycle planner now sees
+  orphaned projects. One with a missing folder is never slept; in
+  `suggest` mode it gets an `archive` suggestion at once (reason
+  `folder-missing`), in `auto` mode it is archived once idle for
+  `sleep_after_days` (`archive_after_days` when that is 0, never when
+  both are 0), and a pin exempts it. `loctx lifecycle` (table and
+  `--json`, which gains `missing`), `/api/projects` (orphan rows gain
+  `optedIn`) and the Orphaned section of /projects mark these projects
+  "folder missing" and offer archive and restore next to purge. The CLI
+  lifecycle verbs accept the old path of a project whose folder is
+  gone. Archive reads only the index; restore and wake of such a
+  project bring the index back without a reconcile, watcher or analyzer
+  backfill, and say so in a warning. Before this, restore ran a
+  reconcile that removed every restored file because none existed on
+  disk. An archive that cannot be used (another embedding model, a
+  newer schema, a bad hash) is kept and the restore refused, since
+  there is nothing to re-index from. The daemon logs one line per
+  lifecycle transition with the project, states, duration and reason;
+  the scheduler's own `: ok` line is gone.
 
 ## [0.7.0] - 2026-09-30
 

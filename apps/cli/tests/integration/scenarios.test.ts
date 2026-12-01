@@ -312,6 +312,32 @@ describe("loctx CLI: lifecycle verbs without a daemon (#596)", () => {
     );
     expect(lifecycleJson().policy.mode).toBe("suggest");
   });
+
+  it("a project whose folder is gone is listed with a marker and an archive suggestion (#616)", () => {
+    expect(runCli(["index", ctx.project]).status).toBe(0);
+    rmSync(ctx.project, { recursive: true, force: true });
+
+    const r = runCli(["lifecycle"]);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toMatch(
+      /demo \(folder missing\)\s+awake\s+\d+ d\s+archive \(folder-missing\)/,
+    );
+    expect(lifecycleJson().projects).toEqual([
+      expect.objectContaining({
+        name: "demo",
+        missing: true,
+        state: "awake",
+        suggestion: { verb: "archive", reason: "folder-missing" },
+      }),
+    ]);
+
+    // The gone path still names the recorded project (no marker walk).
+    const pinned = runCli(["pin", ctx.project]);
+    expect(pinned.status).toBe(0);
+    expect(pinned.stderr).toContain("demo: pinned");
+    // Pinned: no suggestion.
+    expect(lifecycleJson().projects[0]).toMatchObject({ pinned: true, suggestion: null });
+  });
 });
 
 describe("loctx CLI: lifecycle verbs against a daemon (#596)", () => {
@@ -410,6 +436,35 @@ describe("loctx CLI: lifecycle verbs against a daemon (#596)", () => {
       await new Promise((r) => setTimeout(r, 200));
     }
     expect(lifecycleJson().projects[0]?.state).toBe("awake");
+  }, 90_000);
+
+  it("archive and restore a project whose folder is gone; restore skips the reconcile (#616)", async () => {
+    expect(runCli(["index", ctx.project]).status).toBe(0);
+    const before = runCli(["search", "authentication", "--path", ctx.project]);
+    expect(before.stdout).toContain("src/auth.ts");
+    rmSync(ctx.project, { recursive: true, force: true });
+    await startDaemon();
+
+    expect(lifecycleJson().projects).toEqual([
+      expect.objectContaining({
+        name: "demo",
+        missing: true,
+        suggestion: { verb: "archive", reason: "folder-missing" },
+      }),
+    ]);
+    const archived = runCli(["archive", ctx.project, "--timeout", "600"]);
+    expect(archived.status).toBe(0);
+    expect(archived.stderr).toMatch(/\[loctx archive\] demo: awake → archived/);
+
+    const restored = runCli(["restore", ctx.project, "--timeout", "600"]);
+    expect(restored.status).toBe(0);
+    expect(restored.stderr).toMatch(/\[loctx restore\] demo: archived → awake \(\d+\.\ds\)\./);
+    expect(restored.stderr).toContain(
+      "[loctx restore] warning: folder missing: watcher, reconcile and analyzer backfill skipped",
+    );
+    const after = runCli(["search", "authentication", "--path", ctx.project]);
+    expect(after.status).toBe(0);
+    expect(after.stdout).toContain("src/auth.ts");
   }, 90_000);
 });
 

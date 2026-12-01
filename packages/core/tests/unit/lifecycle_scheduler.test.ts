@@ -231,12 +231,14 @@ describe("LifecycleScheduler: modes", () => {
       "archive:old:schedule",
     ]);
     expect(report.executed.every((e) => e.ok)).toBe(true);
-    expect(h.logs.filter((l) => l.endsWith(": ok"))).toEqual([
-      "[loctx lifecycle] wake sleepy: ok",
-      "[loctx lifecycle] sleep idle: ok",
-      "[loctx lifecycle] archive gone: ok",
-      "[loctx lifecycle] archive old: ok",
+    expect(report.executed.map((e) => `${e.action.verb} ${e.action.projectName}`)).toEqual([
+      "wake sleepy",
+      "sleep idle",
+      "archive gone",
+      "archive old",
     ]);
+    // The per-transition success line is ProjectLifecycle's (#616), not the scheduler's.
+    expect(h.logs.filter((l) => l.endsWith(": ok"))).toEqual([]);
     expect(h.scheduler.lastReport()).toBe(report);
   });
 
@@ -454,6 +456,70 @@ describe("LifecycleScheduler: hot reload (R14)", () => {
   });
 });
 
+describe("LifecycleScheduler: missing folders (#616)", () => {
+  /** A recorded project whose folder was deleted after it was indexed. */
+  function seedGone(name: string, s: Seed = {}): Project {
+    const p = seed(name, s);
+    rmSync(p.root, { recursive: true, force: true });
+    return p;
+  }
+
+  it("suggest: archive (folder-missing) at once, opted in or not; never sleep; pinned left alone", async () => {
+    seedGone("fresh", { idleDays: 0 });
+    seedGone("inactive", { active: false, idleDays: 0 });
+    seedGone("pinned", { idleDays: 90, pinned: true });
+    seedGone("asleep", { lifecycle: "sleeping", idleDays: 1 });
+    seedGone("empty", { files: 0, idleDays: 90 });
+    const h = harness({ mode: "suggest" });
+    const report = await h.scheduler.tick();
+    expect(report.plan.actions.map((a) => `${a.verb}:${a.projectName}:${a.reason}`).sort()).toEqual(
+      [
+        "archive:asleep:folder-missing",
+        "archive:fresh:folder-missing",
+        "archive:inactive:folder-missing",
+      ],
+    );
+    expect(h.lifecycle.calls).toEqual([]);
+  });
+
+  it("auto: waits sleep_after_days, then archives with reason schedule; never sleeps first", async () => {
+    seedGone("young", { idleDays: 6 });
+    seedGone("due", { idleDays: 7 });
+    const h = harness();
+    await h.scheduler.tick();
+    expect(h.lifecycle.calls).toEqual(["archive:due:schedule"]);
+  });
+
+  it("auto: the re-check drops the archive when the folder came back meanwhile", async () => {
+    const p = seedGone("back", { idleDays: 10 });
+    const h = harness();
+    // The battery gate runs between planning and the first archive: the
+    // folder reappears right there (a volume mounted mid-tick).
+    const scheduler = new LifecycleScheduler({
+      lifecycle: h.lifecycle.port,
+      state,
+      discovery: new WorkspaceDiscovery([ws], { cacheTtlMs: 0 }),
+      reconciler: { status: () => ({ running: false, currentProjectId: null }) as never },
+      policy: () => h.policy,
+      paths,
+      backgroundGate: {
+        allow: async () => {
+          mkdirSync(join(p.root, ".git"), { recursive: true });
+          return true;
+        },
+      },
+      clock: () => NOW,
+      footprintBytes: () => 0,
+      indexBytes: () => 0,
+      log: () => undefined,
+    });
+    const report = await scheduler.tick();
+    expect(report.plan.actions.map((a) => a.reason)).toEqual(["folder-missing"]);
+    expect(report.skipped.map((a) => a.projectName)).toEqual(["back"]);
+    expect(h.lifecycle.calls).toEqual([]);
+  });
+});
+
 describe("buildPlanInput", () => {
   function input(h: Harness) {
     return buildPlanInput(
@@ -515,13 +581,20 @@ describe("buildPlanInput", () => {
     expect(built.candidates[0]?.changedOnDisk).toBe(true);
   });
 
-  it("orphaned and never-recorded projects never appear", () => {
+  it("never-recorded projects never appear; orphans do, flagged missing when the root is gone (#616)", () => {
     seed("kept", { idleDays: 50 });
     const orphan = seed("orphan", { idleDays: 50 });
     rmSync(orphan.root, { recursive: true, force: true });
     mkdirSync(join(ws, "fresh", ".git"), { recursive: true }); // discovered, no row
+    // Recorded, root still a directory, but no marker any more: outside-roots.
+    const unmarked = seed("unmarked", { active: false, idleDays: 50 });
+    rmSync(join(unmarked.root, ".git"), { recursive: true, force: true });
     const h = harness();
-    expect(input(h).candidates.map((c) => c.name)).toEqual(["kept"]);
+    const byName = new Map(input(h).candidates.map((c) => [c.name, c]));
+    expect([...byName.keys()].sort()).toEqual(["kept", "orphan", "unmarked"]);
+    expect(byName.get("kept")?.missing).toBe(false);
+    expect(byName.get("orphan")).toMatchObject({ missing: true, changedOnDisk: false });
+    expect(byName.get("unmarked")?.missing).toBe(false);
   });
 
   it("not-opted-in known projects are candidates; busy, data and bytes come from state", () => {

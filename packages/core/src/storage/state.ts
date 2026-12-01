@@ -785,6 +785,16 @@ export class StateStore {
   }
 
   /**
+   * Drop a project's `failed` enrichments (#616); returns rows removed.
+   * For a project whose folder is missing: its analyzer tasks failed
+   * with ENOENT, and without the rows the backfill re-enqueues those
+   * files once the folder is back (a failed row never counted as done).
+   */
+  deleteFailedEnrichmentsForProject(projectId: ProjectId): number {
+    return this.write("delete_failed_file_enrichments_for_project", [projectId]).changes;
+  }
+
+  /**
    * Per-project chunk counts. Used by the admin projects table — single
    * GROUP BY join instead of per-row queries, so the page stays cheap on
    * workspaces with many projects.
