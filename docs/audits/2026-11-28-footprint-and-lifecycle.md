@@ -1,6 +1,7 @@
 # Local footprint and project lifecycle (#577)
 
-Date: 2026-11-28. Status: inventory filed; story 1 in progress. Each
+Date: 2026-11-28. Status: all four stories implemented as a stack of
+pull requests (#597 to #614); results are in the last section. Each
 finding links to the issue that carries its design and acceptance
 criteria, so this document stays an index and a baseline.
 
@@ -130,3 +131,68 @@ and #595.
   contents.
 - Idle projects stop costing CPU, then disk, on schedule, and come back
   without re-embedding.
+
+## Results (2026-11-28)
+
+Measured on a scratch copy of the reference install, opened with the
+build at the top of the stack. The live data directory was not touched.
+
+| Item | Before | After upgrade + one maintenance pass |
+|---|---|---|
+| `state.sqlite3` + WAL | 990 MB | 109 MB |
+| LanceDB table | 257 MB | 53 MB |
+| Schema upgrade, 11 to 15 | | 4.7 s, nothing re-embedded |
+
+The startup backfill then re-derives duplicate windows, an estimated
+17 MB, so the data dir excluding `tools/` lands near 180 MB against the
+500 MB target.
+
+Where the space was:
+
+- 345 MB of stride-1 duplicate windows stored as JSON (#586).
+- 169 MB of the 204 MB of FTS text was 563 duplicate rows; one 542 KB
+  chunk was stored 307 times (#587). Unique text is 34.6 MB.
+- About 200 MB of the Lance table was the same chunk text (#587).
+- 252 MB of WAL that was never truncated (#582).
+
+Other measurements:
+
+| Change | Result |
+|---|---|
+| Model idle unload (#588) | process RSS 284 MB loaded, 158 MB after unload, 118 MB at boot |
+| Analyzer batching (#591), 97 files | semgrep 130 s to 3.5 s; lizard 7.9 s to 0.4 s; ast-grep 1.5 s to 0.1 s |
+| Thread cap (#590), 14 cores | default of half the cores matches what ONNX already chose; the gain is the knob |
+| Retrieval eval | Hit@10 0.771, MRR@10 0.404, nDCG@10 0.458 before and after every retrieval-touching change |
+
+Still to measure once the stack is merged and a daemon runs on it:
+daemon RSS idle and indexing, stdio MCP RSS in bridge mode, and
+reconcile wall time on the reference workspace.
+
+## What the work turned up
+
+- **Lizard data was always empty (#598).** The parser could not read
+  lizard 1.23+ output, so all 12,934 stored results held no functions.
+  Quality findings and Code Health scores change once it is fixed.
+- **ast-grep exit code 1 (#591).** Files with an error-level match were
+  stored as failed.
+- **Reconcile loop gaps (#593).** A project activated after boot was
+  never reconciled periodically, and a daemon booted with no active
+  project never reconciled at all.
+- **Contentless-delete FTS5 does not maintain BM25 statistics (#610).**
+  The first design for #587 used `contentless_delete=1`. On SQLite
+  3.53.2 such a table never decrements its row count or token totals on
+  delete, so ranking drifts with every re-index, and `'optimize'` does
+  not repair it. The eval harness measures a fresh index and showed no
+  change. The fix is an external-content table over `chunk_text`. Lesson
+  for future storage changes: test ranking after churn, not only on a
+  fresh index; `state-fts-stats.test.ts` now does.
+
+## Follow-ups
+
+- #601: lizard end lines overrun for TypeScript, so a chunk can inherit
+  its neighbour's CCN.
+- #602: `maintain()` should sweep chunks whose file row is gone.
+- `analyzers.batch_size` has no field on the Analyzers tab.
+- FTS `'optimize'` runs on every maintenance pass; it may want a
+  threshold on large, busy indexes.
+

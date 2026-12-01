@@ -142,5 +142,10 @@ daemon running.
   unblocking indexing concurrency + the ANN index trigger (#447).
   Implementation split into #488–#491.
 - `docs/audits/2026-11-28-footprint-and-lifecycle.md` — disk/CPU/memory
-  baseline and the project sleep/archive model. Epic #577, stories
-  #578–#581.
+  baseline, the project sleep/archive model, and measured results. Epic
+  #577, stories #578–#581.
+- FTS: `chunks_fts` is an external-content table over `chunk_text`
+  (#610). Don't switch it to `contentless_delete`: that table type does
+  not maintain BM25 statistics on delete. Storage changes that touch
+  ranking need a churn test (`state-fts-stats.test.ts`), not only the
+  fresh-index eval.
