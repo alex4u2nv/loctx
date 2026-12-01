@@ -48,7 +48,8 @@ CREATE TABLE lifecycle_arc.file_links AS SELECT * FROM main.file_links WHERE 0;
 CREATE TABLE lifecycle_arc.file_enrichments AS SELECT * FROM main.file_enrichments WHERE 0;
 CREATE TABLE lifecycle_arc.duplicate_windows AS SELECT * FROM main.duplicate_windows WHERE 0;
 CREATE TABLE lifecycle_arc.project_health AS SELECT * FROM main.project_health WHERE 0;
--- chunk_text without its integer id: restore hands out fresh ids.
+-- chunk_text without its integer id (restore hands out fresh ids) or its
+-- symbols column (#610; restore re-derives it from chunks.symbols).
 CREATE TABLE lifecycle_arc.chunk_text (chunk_id TEXT PRIMARY KEY, document TEXT NOT NULL);
 -- Every Lance column except project_id; vector = dimension x float32 LE.
 CREATE TABLE lifecycle_arc.vectors (
@@ -128,18 +129,22 @@ FROM lifecycle_arc.vectors WHERE chunk_id > ? ORDER BY chunk_id LIMIT ?;
 -- :name archive_import_chunk_text_batch
 -- Plain INSERT, not OR IGNORE: the batch's stale rows were cleared first,
 -- so a conflict means something is wrong and must roll the batch back.
-INSERT INTO main.chunk_text (chunk_id, document)
-SELECT t.chunk_id, t.document
+-- symbols (#610) is re-derived from the payload's chunks row exactly as
+-- replaceChunks derives it (NULL -> ''), so the payload format is the one
+-- #594 shipped and older archives import unchanged.
+INSERT INTO main.chunk_text (chunk_id, document, symbols)
+SELECT t.chunk_id, t.document, COALESCE(c.symbols, '')
 FROM lifecycle_arc.chunks c
 JOIN temp.lifecycle_batch b ON b.file_id = c.file_id
 JOIN lifecycle_arc.chunk_text t ON t.chunk_id = c.chunk_id;
 
 -- :name archive_import_chunks_fts_batch
--- Set-based twin of state.sql's per-chunk insert_chunk_fts; same shape as
--- its schema_v13 rebuild. Must run after the chunk_text insert above, in
--- the same transaction as the chunks and chunk_text inserts.
+-- Set-based twin of state.sql's per-chunk insert_chunk_fts. Indexes the
+-- chunk_text row's own values, the ones the FTS 'delete' command will
+-- read back (#610). Must run after the chunk_text insert above, in the
+-- same transaction as the chunks and chunk_text inserts.
 INSERT INTO chunks_fts (rowid, document, symbols)
-SELECT t.id, t.document, COALESCE(c.symbols, '')
+SELECT t.id, t.document, t.symbols
 FROM main.chunks c
 JOIN temp.lifecycle_batch b ON b.file_id = c.file_id
 JOIN main.chunk_text t ON t.chunk_id = c.chunk_id;
@@ -154,12 +159,13 @@ JOIN temp.lifecycle_batch b ON b.file_id = d.file_id;
 -- :name lifecycle_purge_fts_batch
 -- Batch purge, in #587's order: FTS rows are found through chunk_text,
 -- chunk_text rows through chunks. Used by the archive purge (A8) and to
--- clear stale rows for a batch before restore imports it.
-DELETE FROM chunks_fts WHERE rowid IN (
-  SELECT t.id FROM main.chunks c
-  JOIN temp.lifecycle_batch b ON b.file_id = c.file_id
-  JOIN main.chunk_text t ON t.chunk_id = c.chunk_id
-);
+-- clear stale rows for a batch before restore imports it. Same FTS5
+-- 'delete' protocol as state.sql's delete_chunks_fts_for_file (#610).
+INSERT INTO chunks_fts (chunks_fts, rowid, document, symbols)
+SELECT 'delete', t.id, t.document, t.symbols
+FROM main.chunks c
+JOIN temp.lifecycle_batch b ON b.file_id = c.file_id
+JOIN main.chunk_text t ON t.chunk_id = c.chunk_id;
 
 -- :name lifecycle_purge_chunk_text_batch
 DELETE FROM main.chunk_text WHERE chunk_id IN (

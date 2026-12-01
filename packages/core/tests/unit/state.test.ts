@@ -1,6 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type EmbeddingIdentity,
   type FileId,
@@ -16,7 +16,15 @@ import {
   SchemaTooNewError,
   StateStore,
 } from "../../src/storage/state.js";
+import { auditFtsIntegrity } from "../helpers/fts.js";
 import { mkTmpDir, rmTmpDir } from "../helpers/tmp.js";
+
+// #610 R5: FTS integrity check after every chunks_fts write in this file.
+let stopFtsAudit: () => void;
+beforeAll(async () => {
+  stopFtsAudit = await auditFtsIntegrity();
+});
+afterAll(() => stopFtsAudit());
 
 let tmp: string;
 beforeEach(() => {
@@ -1923,10 +1931,13 @@ describe("StateStore project lifecycle columns (#592)", () => {
     raw.close();
   }
 
-  it("a fresh DB is at v14 and a new row starts awake, unpinned, never used", () => {
-    expect(SCHEMA_VERSION).toBe(14);
+  it("a fresh DB is at the head (v14 or later) and a new row starts awake, unpinned, never used", () => {
+    // The ladder continues past v14 (v15, #610); the store ends at the head.
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(14);
     const store = new StateStore(join(tmp, "state.db"));
-    expect(rawDb(store).prepare("PRAGMA user_version").get()?.["user_version"]).toBe(14);
+    expect(rawDb(store).prepare("PRAGMA user_version").get()?.["user_version"]).toBe(
+      SCHEMA_VERSION,
+    );
     expect(projectColumns(store)).toEqual(expect.arrayContaining([...LIFECYCLE_COLUMNS]));
 
     const p = makeProject();
@@ -1983,7 +1994,9 @@ describe("StateStore project lifecycle columns (#592)", () => {
     const before = new Date().toISOString();
     const store = new StateStore(dbPath);
     const after = new Date().toISOString();
-    expect(rawDb(store).prepare("PRAGMA user_version").get()?.["user_version"]).toBe(14);
+    expect(rawDb(store).prepare("PRAGMA user_version").get()?.["user_version"]).toBe(
+      SCHEMA_VERSION,
+    );
     const rows = store.listProjects();
     expect(rows).toHaveLength(2);
     for (const row of rows) {
@@ -2010,7 +2023,9 @@ describe("StateStore project lifecycle columns (#592)", () => {
     }
     await walkBack(dbPath, 13, false);
     const store = new StateStore(dbPath);
-    expect(rawDb(store).prepare("PRAGMA user_version").get()?.["user_version"]).toBe(14);
+    expect(rawDb(store).prepare("PRAGMA user_version").get()?.["user_version"]).toBe(
+      SCHEMA_VERSION,
+    );
     // The section was skipped: the touch and the pin survived.
     expect(store.getProjectRecord(makeProject().id)).toMatchObject({
       lastActivityAt: "2026-03-01T00:00:00.000Z",
