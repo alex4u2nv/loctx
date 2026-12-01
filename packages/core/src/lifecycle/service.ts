@@ -80,8 +80,19 @@ export interface LifecycleDeps {
   readonly freeBytes?: (dir: string) => number;
   /** #616: whether a project root is an existing directory; defaults to a stat. */
   readonly rootExists?: (path: string) => boolean;
+  /**
+   * #616: whether discovery still finds the project under
+   * `workspace_roots` (the daemon passes its cached discovery). An
+   * undiscovered project gets no watcher, reconcile or backfill on wake
+   * or restore. Omitted: every project counts as discovered.
+   */
+  readonly isDiscovered?: (id: ProjectId) => boolean;
   readonly testHooks?: LifecycleTestHooks;
 }
+
+/** #616: the warning a wake or restore of a project outside `workspace_roots` carries. */
+export const OUTSIDE_ROOTS_WARNING =
+  "not under workspace_roots: watcher, reconcile and analyzer backfill skipped; add its root back to workspace_roots to keep it current";
 
 /** #616: the warning a wake or restore of a missing-root project carries. */
 export const MISSING_ROOT_WARNING =
@@ -526,9 +537,16 @@ export class ProjectLifecycle {
    * with ENOENT; the project stays awake on its index alone.
    */
   private async catchUpIfPresent(project: Project, warnings: string[]): Promise<number | null> {
-    if (this.rootExists(project.root)) return this.catchUp(project, warnings);
-    warnings.push(MISSING_ROOT_WARNING);
-    return null;
+    if (!this.rootExists(project.root)) {
+      warnings.push(MISSING_ROOT_WARNING);
+      return null;
+    }
+    // An outside-roots orphan: the user took it out of the watched set.
+    if (this.deps.isDiscovered !== undefined && !this.deps.isDiscovered(project.id)) {
+      warnings.push(OUTSIDE_ROOTS_WARNING);
+      return null;
+    }
+    return this.catchUp(project, warnings);
   }
 
   /** R9: after the commit a catch-up failure is a warning; the project stays awake. */

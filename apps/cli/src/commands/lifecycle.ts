@@ -123,7 +123,8 @@ function printResult(
     console.error(`${tag} ${name}: ${r.verb} failed: ${r.error}`);
     return EXIT.error;
   }
-  if (r.fallback !== null) {
+  // No reconcile ran (#616: the folder is gone too): the warning says what happened.
+  if (r.fallback !== null && r.reindexed !== null) {
     console.error(`${tag} ${name}: archive unusable (${r.fallback}); re-indexing from disk`);
   }
   const detail = [

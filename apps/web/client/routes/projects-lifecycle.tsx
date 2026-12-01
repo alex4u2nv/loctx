@@ -69,13 +69,10 @@ function hasData(row: AnyLifecycleRow): boolean {
 }
 
 function optedIn(row: AnyLifecycleRow): boolean {
-  if ("optedIn" in row) return row.optedIn; // orphan (#616)
+  // An orphan (#616) is out of the watched set whatever its record says:
+  // no sleep or wake (a wake would attach a watcher and reconcile it).
+  if ("rootExists" in row) return false;
   return !("known" in row);
-}
-
-/** #616: an orphan whose recorded folder is gone. */
-export function folderMissing(row: AnyLifecycleRow): boolean {
-  return "rootExists" in row && !row.rootExists;
 }
 
 function targetOf(row: AnyLifecycleRow): LifecycleTarget {
@@ -86,8 +83,8 @@ function targetOf(row: AnyLifecycleRow): LifecycleTarget {
  * Overflow items for the lifecycle transitions the row's state allows
  * (R8): awake + opted in → sleep; sleeping → wake; awake or sleeping
  * with data → archive; archived → restore; any recorded row → pin or
- * unpin. Everything disabled while an op is in flight. A missing folder
- * (#616) never offers sleep: it frees nothing.
+ * unpin. Everything disabled while an op is in flight. An orphan (#616)
+ * offers archive, restore and pin only, never sleep or wake.
  */
 export function lifecycleMenuItems(
   row: AnyLifecycleRow,
@@ -99,7 +96,7 @@ export function lifecycleMenuItems(
   const disabled = busy || lc.op !== null;
   const t = targetOf(row);
   const items: OverflowItem[] = [];
-  if (lc.state === "awake" && optedIn(row) && !folderMissing(row)) {
+  if (lc.state === "awake" && optedIn(row)) {
     items.push({ label: "sleep", icon: "sleep", disabled, onSelect: () => void h.sleep(t) });
   }
   if (lc.state === "sleeping" && optedIn(row)) {

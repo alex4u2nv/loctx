@@ -18,7 +18,11 @@ import type Database from "better-sqlite3";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildRuntime, type Runtime } from "../../src/container.js";
 import { archivePathsFor } from "../../src/lifecycle/archive.js";
-import { MISSING_ROOT_WARNING, ProjectLifecycle } from "../../src/lifecycle/service.js";
+import {
+  MISSING_ROOT_WARNING,
+  OUTSIDE_ROOTS_WARNING,
+  ProjectLifecycle,
+} from "../../src/lifecycle/service.js";
 import { NO_WATCHERS } from "../../src/lifecycle/types.js";
 import type { Project } from "../../src/models.js";
 import { type SearchResponse, WorkspaceSearcher } from "../../src/retrieval/searcher.js";
@@ -355,5 +359,59 @@ describe("archive → restore with the project folder missing (#616 R6)", () => 
     const restored = await lifecycle.restore(project.id, { reason: "user" });
     expect(restored.fallback).toBeNull();
     expect(runtime.state.countProjectRows(project.id).files).toBe(32);
+  }, 60_000);
+
+  it("archive file and folder both gone: restore ends awake and empty, no pending rebuild, says so", async () => {
+    await lifecycle.archive(project.id, { reason: "user" });
+    rmSync(project.root, { recursive: true, force: true });
+    rmSync(archivePathsFor(runtime.config.paths, project.id).archive, { force: true });
+    const reconcile = vi.spyOn(runtime.reconciler, "reconcileAll");
+
+    const restored = await lifecycle.restore(project.id, { reason: "user" });
+    expect(restored).toMatchObject({ to: "awake", fallback: "missing", reindexed: null });
+    expect(restored.warnings[0]).toMatch(
+      /^nothing was recoverable: .* purge it to remove the record$/,
+    );
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(runtime.state.getProjectRecord(project.id)).toMatchObject({
+      lifecycle: "awake",
+      lifecycleOp: null,
+      rebuildPendingAt: null,
+      archiveBytes: null,
+    });
+    expect(await counts()).toEqual({ files: 0, chunks: 0, enrichments: 0, vectors: 0 });
+  }, 60_000);
+});
+
+describe("wake and restore of a project outside workspace_roots (#616)", () => {
+  it("skip the watcher, reconcile and backfill when discovery no longer finds the project", async () => {
+    const reconcile = vi.spyOn(runtime.reconciler, "reconcileAll");
+    const attach = vi.fn(async () => undefined);
+    const backfill = vi.fn(runtime.backfillAnalyzers);
+    const svc = new ProjectLifecycle({
+      state: runtime.state,
+      vectors: runtime.vectors,
+      reconciler: runtime.reconciler,
+      identity: runtime.embeddings.identity,
+      paths: runtime.config.paths,
+      watchers: { attach, detach: async () => undefined },
+      backfillAnalyzers: backfill,
+      isDiscovered: () => false,
+      log: () => undefined,
+    });
+    await svc.sleep(project.id, { reason: "user" });
+    const woke = await svc.wake(project.id, { reason: "user" });
+    expect(woke).toMatchObject({ to: "awake", reindexed: null });
+    expect(woke.warnings).toEqual([OUTSIDE_ROOTS_WARNING]);
+
+    await svc.archive(project.id, { reason: "user" });
+    const restored = await svc.restore(project.id, { reason: "user" });
+    expect(restored).toMatchObject({ to: "awake", fallback: null, reindexed: null });
+    expect(restored.warnings).toEqual([OUTSIDE_ROOTS_WARNING]);
+    expect(runtime.state.countProjectRows(project.id).files).toBe(32);
+
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(attach).not.toHaveBeenCalled();
+    expect(backfill).not.toHaveBeenCalled();
   }, 60_000);
 });

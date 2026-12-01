@@ -497,12 +497,15 @@ export class ArchiveSteps {
   ): Promise<RestoreOutcome> {
     const { state, vectors, paths } = this.deps;
     const files = archivePathsFor(paths, rec.id);
-    if (reason !== "missing" && !this.deps.rootExists(rec.root)) {
-      await this.rollbackRestore(rec.id);
-      throw new LifecycleError(
-        "wrong_state",
-        `the archive of ${rec.name} cannot be restored (${reason}: ${message}) and its folder is missing, so there is nothing to re-index from; the archive is kept`,
-      );
+    if (!this.deps.rootExists(rec.root)) {
+      if (reason !== "missing") {
+        await this.rollbackRestore(rec.id);
+        throw new LifecycleError(
+          "wrong_state",
+          `the archive of ${rec.name} cannot be restored (${reason}: ${message}) and its folder is missing, so there is nothing to re-index from; the archive is kept`,
+        );
+      }
+      return this.unrecoverable(rec, message);
     }
     state.archive.detachArchive();
     rmSync(files.payloadTmp, { force: true });
@@ -517,6 +520,32 @@ export class ArchiveSteps {
       record: rec,
       fallback: reason,
       warnings: [`archive not used (${reason}): ${message}; re-indexing from disk`],
+    };
+  }
+
+  /**
+   * #616: archive file and project folder both gone. Nothing can come
+   * back, so the project ends awake and empty with no op and no pending
+   * rebuild (a pending rebuild would keep it busy for the planner
+   * forever, with no folder to rebuild from).
+   */
+  private async unrecoverable(rec: ProjectRecord, message: string): Promise<RestoreOutcome> {
+    const { state, vectors, paths } = this.deps;
+    const files = archivePathsFor(paths, rec.id);
+    state.archive.detachArchive();
+    rmSync(files.payloadTmp, { force: true });
+    await vectors.deleteProjectChunks(rec.id);
+    state.purgeProjectContents(rec.id);
+    state.discardArchiveState(rec.id, this.deps.clock());
+    this.deps.log(
+      `[loctx lifecycle] ${rec.name}: archive and folder both missing; nothing was recoverable`,
+    );
+    return {
+      record: rec,
+      fallback: "missing",
+      warnings: [
+        `nothing was recoverable: ${message} and the project folder is missing; the project is empty, purge it to remove the record`,
+      ],
     };
   }
 

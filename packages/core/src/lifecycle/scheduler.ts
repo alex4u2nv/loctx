@@ -138,6 +138,10 @@ export function buildPlanInput(
   const missing = new Set<ProjectId>(
     inventory.orphaned.filter((o) => !o.rootExists).map((o) => o.project.id),
   );
+  // An orphan plans as not opted in whatever `projects.active` says: the
+  // user took it out of the watched set, so it is never slept or woken
+  // (a wake would attach a watcher and reconcile it), only archived.
+  const orphaned = new Set<ProjectId>(inventory.orphaned.map((o) => o.project.id));
   const ids: ProjectId[] = [
     ...inventory.active.map((a) => a.project.id),
     ...inventory.inactive.filter((i) => i.known).map((i) => i.project.id),
@@ -151,7 +155,7 @@ export function buildPlanInput(
       Object.freeze({
         id,
         name: rec.name,
-        optedIn: rec.active,
+        optedIn: rec.active && !orphaned.has(id),
         lifecycle: rec.lifecycle,
         pinned: rec.pinned,
         busy:
@@ -294,12 +298,16 @@ export class LifecycleScheduler {
     const executed: ExecutedAction[] = [];
     const skipped: PlannedAction[] = [];
     let archives = 0;
+    // The re-check plans orphans as not opted in, like buildPlanInput (#616).
+    const orphaned = new Set<ProjectId>(
+      inventoryProjects(this.deps.discovery, this.deps.state).orphaned.map((o) => o.project.id),
+    );
     for (const action of ordered) {
       if (held && action.verb !== "wake") break;
       // A hot reload away from auto stops a tick mid-way (R14).
       if (!forced && this.deps.policy().mode !== "auto") break;
       if (action.verb === "archive" && archives >= MAX_ARCHIVES_PER_TICK) break;
-      if (!this.stillApplies(action)) {
+      if (!this.stillApplies(action, orphaned)) {
         skipped.push(action);
         continue;
       }
@@ -331,7 +339,7 @@ export class LifecycleScheduler {
    * action, under the live policy and clock. A budget archive re-checks
    * its tier eligibility (unpinned, data, idle at least a day).
    */
-  private stillApplies(action: PlannedAction): boolean {
+  private stillApplies(action: PlannedAction, orphaned: ReadonlySet<ProjectId>): boolean {
     const { state, reconciler, lifecycle } = this.deps;
     const rec = state.getProjectRecord(action.projectId);
     if (rec === null) return false;
@@ -344,7 +352,7 @@ export class LifecycleScheduler {
     const candidate: PlanCandidate = {
       id: rec.id,
       name: rec.name,
-      optedIn: rec.active,
+      optedIn: rec.active && !orphaned.has(rec.id),
       lifecycle: rec.lifecycle,
       pinned: rec.pinned,
       busy,

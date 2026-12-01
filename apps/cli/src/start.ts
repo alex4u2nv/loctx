@@ -176,6 +176,8 @@ export async function start(bootConfig: Config, options: StartOptions): Promise<
           })
         : NO_WATCHERS,
     backfillAnalyzers: runtime.backfillAnalyzers,
+    // #616: discovery's cached walk; an orphan gets no catch-up.
+    isDiscovered: (id) => runtime.discovery.discoverProjects().some((p) => p.id === id),
   });
   // Crash recovery runs before any watcher starts.
   await lifecycle.recover();

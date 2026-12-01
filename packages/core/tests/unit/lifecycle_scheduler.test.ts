@@ -520,6 +520,46 @@ describe("LifecycleScheduler: missing folders (#616)", () => {
   });
 });
 
+describe("LifecycleScheduler: orphans outside the roots (#616)", () => {
+  /** Recorded and opted in, root still a directory, but no marker: no longer discovered. */
+  function seedUnmarked(name: string, s: Seed = {}): Project {
+    const p = seed(name, s);
+    rmSync(join(p.root, ".git"), { recursive: true, force: true });
+    return p;
+  }
+
+  it("plans as not opted in: never slept, never woken, archived only by the idle-inactive rule", async () => {
+    seedUnmarked("idle", { idleDays: 10 }); // would sleep if opted in
+    const changed = seedUnmarked("napping", { lifecycle: "sleeping", idleDays: 2 });
+    seedUnmarked("old", { idleDays: 40 });
+    const h = harness();
+    h.mtimes.set(changed.root, NOW.getTime()); // would wake if opted in
+    const built = buildPlanInput(
+      {
+        lifecycle: h.lifecycle.port,
+        state,
+        discovery: new WorkspaceDiscovery([ws], { cacheTtlMs: 0 }),
+        reconciler: { status: () => ({ running: false, currentProjectId: null }) as never },
+        policy: () => h.policy,
+        paths,
+        mtimeMs: (p) => h.mtimes.get(p) ?? null,
+      },
+      NOW,
+    );
+    const byName = new Map(built.candidates.map((c) => [c.name, c]));
+    for (const name of ["idle", "napping", "old"]) {
+      expect(byName.get(name)).toMatchObject({ optedIn: false, missing: false });
+    }
+    const report = await h.scheduler.tick();
+    expect(report.plan.actions.map((a) => `${a.verb}:${a.projectName}:${a.reason}`)).toEqual([
+      "archive:old:idle-inactive",
+    ]);
+    // The executor's re-check agrees (orphan → not opted in), so it runs.
+    expect(h.lifecycle.calls).toEqual(["archive:old:schedule"]);
+    expect(report.skipped).toEqual([]);
+  });
+});
+
 describe("buildPlanInput", () => {
   function input(h: Harness) {
     return buildPlanInput(

@@ -271,7 +271,11 @@
   `suggest` mode it gets an `archive` suggestion at once (reason
   `folder-missing`), in `auto` mode it is archived once idle for
   `sleep_after_days` (`archive_after_days` when that is 0, never when
-  both are 0), and a pin exempts it. `loctx lifecycle` (table and
+  both are 0), and a pin exempts it. Every orphan plans as not opted
+  in, so one whose folder still exists outside `workspace_roots` is
+  never slept or woken, only archived by the idle rule for deactivated
+  projects; its wake or restore in the daemon skips the watcher,
+  reconcile and backfill. `loctx lifecycle` (table and
   `--json`, which gains `missing`), `/api/projects` (orphan rows gain
   `optedIn`) and the Orphaned section of /projects mark these projects
   "folder missing" and offer archive and restore next to purge. The CLI
@@ -282,7 +286,9 @@
   reconcile that removed every restored file because none existed on
   disk. An archive that cannot be used (another embedding model, a
   newer schema, a bad hash) is kept and the restore refused, since
-  there is nothing to re-index from. The daemon logs one line per
+  there is nothing to re-index from. When the archive file is gone as
+  well, restore leaves the project awake and empty, without a pending
+  rebuild, and says nothing was recoverable. The daemon logs one line per
   lifecycle transition with the project, states, duration and reason;
   the scheduler's own `: ok` line is gone.
 
