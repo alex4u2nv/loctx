@@ -64,6 +64,38 @@ export interface ScannedChunk {
   readonly vector: Float32Array;
 }
 
+/**
+ * One stored vector row with every Lance column, for archive export and
+ * restore import (#594). `vector` is the stored float32s, unconverted.
+ */
+export interface VectorRecord {
+  readonly chunkId: string;
+  readonly projectId: ProjectId;
+  readonly fileId: string;
+  readonly relPath: string;
+  readonly language: string | null;
+  readonly kind: string | null;
+  readonly symbols: string | null;
+  readonly startLine: number | null;
+  readonly endLine: number | null;
+  readonly vector: Float32Array;
+}
+
+/** Default and ceiling for {@link VectorStore.scanProjectVectors} batches. */
+export const VECTOR_SCAN_BATCH = 1024;
+
+const RECORD_COLUMNS = [
+  "chunk_id",
+  "file_id",
+  "rel_path",
+  "language",
+  "kind",
+  "symbols",
+  "start_line",
+  "end_line",
+  "vector",
+] as const;
+
 export function collectionNameFor(identity: EmbeddingIdentity): string {
   return `${TABLE_PREFIX}${collectionSuffix(identity)}`;
 }
@@ -105,6 +137,19 @@ interface LanceQueryBuilder {
   select(columns: ReadonlyArray<string>): LanceQueryBuilder;
   limit(n: number): LanceQueryBuilder;
   toArray(): Promise<Array<Record<string, unknown>>>;
+  /**
+   * Streaming execution: an async iterable of Arrow record batches with
+   * backpressure. Declared `protected` in the 0.27.2 typings but public
+   * at runtime; it is the only entry point that takes `maxBatchLength`
+   * (`[Symbol.asyncIterator]` always uses Lance's default of 1024).
+   */
+  execute(options?: { readonly maxBatchLength?: number }): AsyncIterable<LanceRecordBatch>;
+}
+
+/** The slice of an Arrow `RecordBatch` the archive export reads. */
+interface LanceRecordBatch {
+  readonly numRows: number;
+  toArray(): Array<Record<string, unknown>>;
 }
 
 interface LanceConnection {
@@ -162,6 +207,23 @@ export interface VectorStore {
    * daemon is the sole writer, so `deleteUnverified` is safe here.
    */
   readonly compact: () => Promise<void>;
+  /**
+   * Every vector row of one project, in batches of at most
+   * `maxBatchLength` rows (#594 R9), with no row limit. Streams with
+   * Lance's backpressure, so only the batch in hand is materialised.
+   * Read-only; does not take the writer mutex.
+   */
+  readonly scanProjectVectors: (
+    projectId: ProjectId,
+    maxBatchLength?: number,
+  ) => AsyncIterable<ReadonlyArray<VectorRecord>>;
+  /**
+   * Append rows as given (restore, #594). `add`, not `mergeInsert`: the
+   * caller deletes the project's rows first. Under the writer mutex.
+   */
+  readonly insertVectorRecords: (rows: ReadonlyArray<VectorRecord>) => Promise<void>;
+  /** Vector rows for one project in the current collection. */
+  readonly countProjectVectors: (projectId: ProjectId) => Promise<number>;
 }
 
 export function createVectorStore(
@@ -298,6 +360,34 @@ export function createVectorStore(
         t.optimize({ cleanupOlderThan: new Date(), deleteUnverified: true }),
       );
     },
+
+    scanProjectVectors: (projectId, maxBatchLength = VECTOR_SCAN_BATCH) => ({
+      async *[Symbol.asyncIterator]() {
+        const max = Math.max(1, Math.min(maxBatchLength, VECTOR_SCAN_BATCH));
+        const t = await ready();
+        const batches = t
+          .query()
+          .where(`project_id = ${quote(projectId)}`)
+          .select(RECORD_COLUMNS)
+          .execute({ maxBatchLength: max });
+        for await (const batch of batches) {
+          const rows = batch.toArray().map((row) => toVectorRecord(row, projectId));
+          // Lance honours maxBatchLength; re-slice anyway so the bound
+          // holds even if a future version hands back a larger batch.
+          for (let i = 0; i < rows.length; i += max) yield rows.slice(i, i + max);
+        }
+      },
+    }),
+
+    insertVectorRecords: async (rows) => {
+      if (rows.length === 0) return;
+      const t = await ready();
+      const records = rows.map(fromVectorRecord);
+      await writeMutex.runExclusive(() => t.add(records));
+    },
+
+    countProjectVectors: async (projectId) =>
+      (await ready()).countRows(`project_id = ${quote(projectId)}`),
   };
   return api;
 }
@@ -474,6 +564,44 @@ function toFloat32(vec: unknown): Float32Array {
     return Float32Array.from(vec as Iterable<number>);
   }
   return new Float32Array(0);
+}
+
+/**
+ * Map a full scan row to {@link VectorRecord}. The vector arrives as an
+ * Arrow vector whose `toArray()` is a Float32Array view into the batch;
+ * copy it so the record does not pin the whole batch's memory.
+ */
+function toVectorRecord(row: Record<string, unknown>, projectId: ProjectId): VectorRecord {
+  const raw = row["vector"] as { toArray?: () => unknown } | null | undefined;
+  const values = typeof raw?.toArray === "function" ? raw.toArray() : raw;
+  return {
+    chunkId: String(row["chunk_id"] ?? ""),
+    projectId,
+    fileId: String(row["file_id"] ?? ""),
+    relPath: String(row["rel_path"] ?? ""),
+    language: stringOrNull(row["language"]),
+    kind: stringOrNull(row["kind"]),
+    symbols: stringOrNull(row["symbols"]),
+    startLine: numberOrNull(row["start_line"]),
+    endLine: numberOrNull(row["end_line"]),
+    vector: values instanceof Float32Array ? values.slice() : toFloat32(values),
+  };
+}
+
+function fromVectorRecord(r: VectorRecord): Record<string, unknown> {
+  return {
+    chunk_id: r.chunkId,
+    project_id: r.projectId,
+    file_id: r.fileId,
+    rel_path: r.relPath,
+    language: r.language,
+    kind: r.kind,
+    symbols: r.symbols,
+    start_line: r.startLine,
+    end_line: r.endLine,
+    // A Float32Array lands in the FixedSizeList<Float32> column bit for bit.
+    vector: r.vector,
+  };
 }
 
 function numberOrNull(v: unknown): number | null {

@@ -197,8 +197,8 @@ export interface SearchResponse {
   readonly warnings: ReadonlyArray<string>;
   /**
    * Projects whose results may be stale (#593): the scoped project when
-   * it is not awake, and for `mode: "all"` each sleeping project that
-   * contributed a result. At most 20.
+   * it is not awake, and for `mode: "all"` each archived or in-op project
+   * (#594) plus each sleeping project that contributed a result. At most 20.
    */
   readonly lifecycle: ReadonlyArray<LifecycleNotice>;
 }
@@ -255,10 +255,23 @@ export class WorkspaceSearcher {
     const wantsVector = this.retrieval.mode !== "lexical";
     const wantsLexical = this.retrieval.mode !== "vector";
 
-    const [matches, lexicalMatches] = await Promise.all([
+    const [vectorHits, lexicalHits] = await Promise.all([
       wantsVector ? this.runVectorBranch(request, scope, fetchK) : Promise.resolve([]),
       wantsLexical ? this.runLexicalBranch(request, scope, fetchK) : Promise.resolve([]),
     ]);
+    // Archived projects' rows never reach a result (#594 R14), including
+    // while a restore is writing them back and leftover vectors from an
+    // interrupted archive. Filtered by project id before fusion, so the
+    // hidden hits cost no text lookup either. Same snapshot as the notices.
+    const hidden = new Set(records.filter((r) => r.lifecycle === "archived").map((r) => r.id));
+    const matches =
+      hidden.size === 0
+        ? vectorHits
+        : vectorHits.filter(
+            (m) => !hidden.has(String(m.metadata["project_id"] ?? "") as ProjectId),
+          );
+    const lexicalMatches =
+      hidden.size === 0 ? lexicalHits : lexicalHits.filter((m) => !hidden.has(m.projectId));
 
     // Build a projectId → Project map so each result can carry its absolute
     // root. Served from the discovery layer's short-TTL cache (#443); only

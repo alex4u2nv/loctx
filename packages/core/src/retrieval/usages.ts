@@ -58,8 +58,16 @@ export function findSymbolUsages(
     projects = discovery.discoverProjects();
   }
 
+  // Archived projects are hidden from every read path (#594 R14).
+  const hidden = new Set(
+    state
+      .listProjects()
+      .filter((r) => r.lifecycle === "archived")
+      .map((r) => r.id),
+  );
   const out: SymbolUsageProject[] = [];
   for (const project of projects) {
+    if (hidden.has(project.id)) continue;
     const { defs, refs } = state.findSymbol(project.id, symbol);
     if (defs.length === 0 && refs.length === 0) continue;
     out.push({ project, defs, refs });

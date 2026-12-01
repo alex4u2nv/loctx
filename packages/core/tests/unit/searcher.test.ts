@@ -59,6 +59,7 @@ interface FakeIndexedProject {
   readonly root: string;
   readonly active?: boolean;
   readonly lifecycle?: "awake" | "sleeping" | "archived";
+  readonly lifecycleOp?: "archiving" | "restoring" | null;
 }
 
 function fakeState(
@@ -99,7 +100,7 @@ function fakeState(
         active: p.active ?? true,
         lifecycle: p.lifecycle ?? "awake",
         lifecycleChangedAt: p.lifecycle === undefined ? null : "2026-11-01T00:00:00.000Z",
-        lifecycleOp: null,
+        lifecycleOp: p.lifecycleOp ?? null,
       })),
   } as unknown as StateStore;
 }
@@ -1060,5 +1061,76 @@ describe("WorkspaceSearcher lifecycle notices (#593)", () => {
     );
     const r = await searcher.search({ query: "foo", path: sleepy.root });
     expect(r.lifecycle).toEqual([expect.objectContaining({ state: "sleeping", scoped: true })]);
+  });
+});
+
+describe("WorkspaceSearcher hides archived projects (#594 R14, R15)", () => {
+  const restoring = fakeProject("p1", "restoring", "/tmp/hidden-restoring");
+  const awake = fakeProject("p2", "awake", "/tmp/hidden-awake");
+  const archiving = fakeProject("p3", "archiving", "/tmp/hidden-archiving");
+  const vec = (chunkId: string, pid: string): VectorMatch => ({
+    chunkId,
+    score: 0.9,
+    metadata: { ...baseMeta, project_id: pid, rel_path: `src/${chunkId}.ts` },
+  });
+  const lex = (chunkId: string, pid: string): LexicalMatch => ({
+    chunkId,
+    fileId: "f1" as never,
+    projectId: projectId(pid),
+    relPath: `src/${chunkId}.ts`,
+    startLine: 1,
+    endLine: 5,
+    kind: "function",
+    symbols: Object.freeze([]),
+    document: "foo body",
+    rank: -1,
+  });
+
+  it("mid-restore (rows present, still archived): no hits from it, one archived notice", async () => {
+    const documentsAskedFor: string[][] = [];
+    const state = fakeState([lex("l1", "p1"), lex("l2", "p2")], undefined, [
+      { ...restoring, lifecycle: "archived", lifecycleOp: "restoring" },
+      { ...awake, lifecycle: "awake" },
+      { ...archiving, lifecycle: "awake", lifecycleOp: "archiving" },
+    ]);
+    (state as { getChunkDocuments: unknown }).getChunkDocuments = (ids: string[]) => {
+      documentsAskedFor.push([...ids]);
+      return new Map<string, string>();
+    };
+    const searcher = new WorkspaceSearcher(
+      fakeVectors([vec("v1", "p1"), vec("v2", "p2"), vec("v3", "p3")]),
+      fakeEmbeddings(),
+      fakeDiscovery([restoring, awake, archiving]),
+      state,
+    );
+    const r = await searcher.search({ query: "foo" });
+    expect(r.results.map((x) => x.projectId).sort()).toEqual(["p2", "p2", "p3"]);
+    // Hidden hits are dropped before any text lookup.
+    expect(documentsAskedFor.flat().sort()).toEqual(["v2", "v3"]);
+    expect(r.lifecycle).toEqual([
+      expect.objectContaining({ projectId: "p3", state: "awake", op: "archiving", scoped: false }),
+      expect.objectContaining({
+        projectId: "p1",
+        state: "archived",
+        op: "restoring",
+        scoped: false,
+      }),
+    ]);
+  });
+
+  it("an archived project with no hits at all still gets an unscoped notice", async () => {
+    const searcher = new WorkspaceSearcher(
+      fakeVectors([vec("v2", "p2")]),
+      fakeEmbeddings(),
+      fakeDiscovery([restoring, awake]),
+      fakeState([], undefined, [
+        { ...restoring, lifecycle: "archived" },
+        { ...awake, lifecycle: "awake" },
+      ]),
+    );
+    const r = await searcher.search({ query: "foo" });
+    expect(r.lifecycle).toEqual([
+      expect.objectContaining({ projectId: "p1", state: "archived", scoped: false }),
+    ]);
   });
 });

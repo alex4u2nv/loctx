@@ -40,6 +40,36 @@
   sleep yet, since the scheduler (#595) and the CLI and UI verbs (#596)
   come later. A daemon upgraded from an earlier build sees every project
   awake and behaves as before.
+- Projects can be archived and restored without re-embedding (#594).
+  `ProjectLifecycle.archive` writes one file per project,
+  `<data dir>/archives/<project id>.loctxarc` (format 1: a Brotli
+  compressed SQLite payload with a trailing JSON manifest and SHA-256
+  hashes of both sides), then removes the project's rows from every
+  per-project table and its vectors from LanceDB. `usage_stats` stays.
+  `restore` loads the rows and vectors back without calling the
+  embedding model, marks the project awake, deletes the archive and
+  runs one stat-trusting reconcile, so only files edited, added or
+  deleted while archived cost any work. An archive written under
+  another embedding model, by a newer schema, in an unknown format, with
+  a bad hash or missing columns, or whose file is gone is discarded:
+  the project re-indexes from disk and the result names the reason in
+  `fallback`. Both operations work in 500-file transactions with yields
+  in between and hold at most one batch of vectors (1024 out, 1000 in)
+  in memory, refuse with `insufficient_disk` below twice the expected
+  size plus 256 MiB free, and run one at a time per daemon. A crash
+  before the commit point leaves the project as it was; a crash after
+  it leaves the project archived (or restored), and the next boot
+  finishes or rolls back the operation and sweeps stray files. While a
+  project is archived or mid-operation, the indexer refuses writes to
+  it (`ProjectFrozenError`: `/api/index` with its path answers 409,
+  `refresh_workspace` with its path a tool error, workspace-wide index
+  calls skip it), the reconciler skips it, and search, `find_usages`
+  and `find_literal` return none of its rows. Workspace-wide searches
+  list every archived or mid-operation project in `lifecycle`. A scoped
+  search or tool call, `wake`, or activating an archived project
+  restores it. Purge, rebuild and both index resets delete the affected
+  archive files. No schema change. Nothing archives a project on its
+  own yet; the scheduler (#595) and the CLI and UI verbs (#596) follow.
 
 ### Changed
 

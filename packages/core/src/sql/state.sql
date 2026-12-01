@@ -385,6 +385,38 @@ UPDATE projects SET last_activity_at = @at
 -- :name set_project_lifecycle
 UPDATE projects SET lifecycle = ?, lifecycle_changed_at = ? WHERE id = ?;
 
+-- :name set_project_lifecycle_op
+-- Persisted archive / restore op (#594); NULL clears it.
+UPDATE projects SET lifecycle_op = ? WHERE id = ?;
+
+-- :name commit_project_archive
+-- Archive commit point (#594 A6). The op stays 'archiving' until the
+-- purge after it finishes (A9).
+UPDATE projects
+   SET lifecycle = 'archived', lifecycle_changed_at = ?, archive_bytes = ?
+ WHERE id = ?;
+
+-- :name fallback_project_restore
+-- Restore fallback (#594 R8): awake, and the next reconcile (or boot)
+-- re-indexes every file from disk.
+UPDATE projects
+   SET lifecycle = 'awake', lifecycle_op = NULL, lifecycle_changed_at = @at,
+       archive_bytes = NULL, rebuild_pending_at = @at
+ WHERE id = @id;
+
+-- :name discard_project_archive
+-- Un-archive without restoring (#594 discardArchive: purge, rebuild).
+UPDATE projects
+   SET lifecycle = 'awake', lifecycle_op = NULL, lifecycle_changed_at = ?,
+       archive_bytes = NULL
+ WHERE id = ? AND (lifecycle = 'archived' OR lifecycle_op IS NOT NULL);
+
+-- :name count_project_files
+SELECT COUNT(*) AS n FROM files WHERE project_id = ?;
+
+-- :name count_project_chunks
+SELECT COUNT(*) AS n FROM files f JOIN chunks c ON c.file_id = f.file_id WHERE f.project_id = ?;
+
 -- :name set_project_lifecycle_pinned
 UPDATE projects SET lifecycle_pinned = ? WHERE id = ?;
 
@@ -815,6 +847,8 @@ ORDER BY rel_path;
 -- total file coverage should supplement with a direct fs scan.
 --
 -- Unscoped, so it drives from chunk_text (a full scan of the text).
+-- All three variants drop archived projects on the projects join (#594
+-- R14): their rows may exist only mid-restore, and are never results.
 SELECT c.chunk_id   AS chunk_id,
        c.file_id    AS file_id,
        f.project_id AS project_id,
@@ -827,7 +861,7 @@ SELECT c.chunk_id   AS chunk_id,
 FROM chunk_text t
 JOIN chunks c   ON c.chunk_id = t.chunk_id
 JOIN files f    ON f.file_id = c.file_id
-JOIN projects p ON p.id = f.project_id
+JOIN projects p ON p.id = f.project_id AND p.lifecycle != 'archived'
 WHERE t.document LIKE ? ESCAPE '\'
   AND f.error IS NULL
 ORDER BY f.rel_path, c.start_line;
@@ -850,7 +884,7 @@ SELECT c.chunk_id   AS chunk_id,
 FROM files f
 JOIN chunks c     ON c.file_id = f.file_id
 JOIN chunk_text t ON t.chunk_id = c.chunk_id
-JOIN projects p   ON p.id = f.project_id
+JOIN projects p   ON p.id = f.project_id AND p.lifecycle != 'archived'
 WHERE t.document LIKE ? ESCAPE '\'
   AND f.project_id = ?
   AND f.error IS NULL
@@ -873,7 +907,7 @@ SELECT c.chunk_id   AS chunk_id,
 FROM files f
 JOIN chunks c     ON c.file_id = f.file_id
 JOIN chunk_text t ON t.chunk_id = c.chunk_id
-JOIN projects p   ON p.id = f.project_id
+JOIN projects p   ON p.id = f.project_id AND p.lifecycle != 'archived'
 WHERE t.document LIKE ? ESCAPE '\'
   AND f.project_id = ?
   AND f.rel_path LIKE ? ESCAPE '\'

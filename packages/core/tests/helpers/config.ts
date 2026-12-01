@@ -27,6 +27,7 @@ export function makeTestConfig(
       vectorDir: join(dataDir, "vectors"),
       stateDb: join(dataDir, "state.sqlite3"),
       logsDir: join(dataDir, "logs"),
+      archiveDir: join(dataDir, "archives"),
     }),
     embedding: Object.freeze({
       provider: "fake",

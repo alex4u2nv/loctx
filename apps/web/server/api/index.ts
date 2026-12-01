@@ -49,7 +49,7 @@ export function mountApi(
   mountModels(app, config);
   mountFindUsages(app, config, getRuntime);
   mountFindLiteral(app, config, getRuntime);
-  mountOps(app, config, getRuntime, rebuildTracker);
+  mountOps(app, config, getRuntime, rebuildTracker, lifecycle);
   mountWatchers(app, watcherRegistry);
   mountMcpTools(app, config);
   mountLogs(app, config, getRuntime);

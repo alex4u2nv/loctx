@@ -39,7 +39,8 @@ function notice(rec: ProjectRecord, scoped: boolean): LifecycleNotice {
 /**
  * Opted-in records only. The scoped project gets a notice when it is not
  * awake or has an op in flight; a `mode: "all"` search adds every
- * sleeping project that contributed a result. Scoped first, then by
+ * sleeping project that contributed a result and every archived or
+ * in-op project (#594). Scoped first, then by
  * name; at most {@link MAX_LIFECYCLE_NOTICES}.
  */
 export function lifecycleNotices(
@@ -52,11 +53,17 @@ export function lifecycleNotices(
   const scoped = optedIn
     .filter((r) => r.id === scopedId && (r.lifecycle !== "awake" || r.lifecycleOp !== null))
     .map((r) => notice(r, true));
-  // #594 adds archived and in-op projects here.
+  // #594 R15: every archived or in-op project too, result or not; its
+  // rows are hidden, so it can never be among the results.
   const others =
     scope.mode === "all"
       ? optedIn
-          .filter((r) => r.lifecycle === "sleeping" && resultProjectIds.has(r.id))
+          .filter(
+            (r) =>
+              r.lifecycle === "archived" ||
+              r.lifecycleOp !== null ||
+              (r.lifecycle === "sleeping" && resultProjectIds.has(r.id)),
+          )
           .sort((a, b) => a.name.localeCompare(b.name))
           .map((r) => notice(r, false))
       : [];

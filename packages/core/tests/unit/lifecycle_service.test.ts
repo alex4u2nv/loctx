@@ -80,7 +80,11 @@ function harness(
   };
   const deps: LifecycleDeps = {
     state,
-    vectors: {} as VectorStore,
+    // Restore (#594) touches only these two; the archive tests use a real store.
+    vectors: {
+      deleteProjectChunks: async () => undefined,
+      countProjectVectors: async () => 0,
+    } as unknown as VectorStore,
     reconciler: {
       status: () => {
         throw new Error("not used");
@@ -94,7 +98,7 @@ function harness(
       },
     },
     identity: { provider: "fake", model: "hash", dimension: 4, normalize: true },
-    paths: {} as StoragePaths,
+    paths: { dataDir: tmp, archiveDir: join(tmp, "archives") } as StoragePaths,
     watchers,
     backfillAnalyzers: async (_targets, opts) => {
       backfillCalls.push(opts?.projectIds);
@@ -268,10 +272,21 @@ describe("ProjectLifecycle.wake", () => {
     expect(backfillCalls).toEqual([]);
   });
 
-  it("an archived project rejects wrong_state until #594", async () => {
-    const { lifecycle } = harness();
+  it("an archived project delegates to restore (#594 R16)", async () => {
+    const { lifecycle, reconcileCalls } = harness();
     state.setProjectLifecycle(DEMO.id, "archived", new Date());
-    expect(await codeOf(lifecycle.wake(DEMO.id, { reason: "user" }))).toBe("wrong_state");
+    const result = await lifecycle.wake(DEMO.id, { reason: "user" });
+    // No archive file in this harness: restore takes the `missing` fallback.
+    expect(result).toMatchObject({
+      verb: "restore",
+      from: "archived",
+      to: "awake",
+      reason: "user",
+      fallback: "missing",
+      reindexed: 3,
+    });
+    expect(reconcileCalls).toEqual([{ ids: [DEMO.id], trustStat: true }]);
+    expect(lifecycleOf()).toBe("awake");
   });
 });
 
@@ -291,6 +306,17 @@ describe("ProjectLifecycle.noteUse (R7)", () => {
     await vi.waitFor(() => expect(lifecycle.inflight()).toEqual([]));
     expect(reconcileCalls).toHaveLength(1);
     expect(lifecycleOf()).toBe("awake");
+  });
+
+  it("a search on an archived project starts a restore (#594 R16)", async () => {
+    const { lifecycle } = harness();
+    state.setProjectLifecycle(DEMO.id, "archived", new Date());
+    lifecycle.noteUse(DEMO.id, "search");
+    expect(lifecycle.inflight()).toEqual([
+      expect.objectContaining({ projectId: DEMO.id, op: "restoring", reason: "use" }),
+    ]);
+    await vi.waitFor(() => expect(lifecycle.inflight()).toEqual([]));
+    expect(lifecycle.lastResult(DEMO.id)).toMatchObject({ verb: "restore", reason: "use" });
   });
 
   it("a watch event never wakes", () => {
@@ -387,7 +413,7 @@ describe("ProjectLifecycle bookkeeping", () => {
     expect(() => lifecycle.setPinned(projectId("nope"), true)).toThrow(LifecycleError);
   });
 
-  it("recover() resolves (no-op until #594)", async () => {
+  it("recover() resolves with nothing to recover", async () => {
     await expect(harness().lifecycle.recover()).resolves.toBeUndefined();
   });
 });

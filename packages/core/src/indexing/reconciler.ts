@@ -161,6 +161,20 @@ export class Reconciler {
   ): Promise<ReconciliationSummary> {
     const started = performance.now();
 
+    // Archived or mid archive / restore (#594 R13): nothing to walk, and
+    // the indexer would refuse every write. Not stamped as reconciled.
+    const rec = this.state.getProjectRecord(project.id);
+    if (rec !== null && (rec.lifecycle === "archived" || rec.lifecycleOp !== null)) {
+      return Object.freeze({
+        project,
+        pruned: 0,
+        reindexed: 0,
+        skipped: 0,
+        failed: 0,
+        elapsedSeconds: (performance.now() - started) / 1000,
+      });
+    }
+
     let pruned = 0;
     for (const fileRow of this.state.listFiles(project.id)) {
       const absPath = join(project.root, fileRow.relPath);
