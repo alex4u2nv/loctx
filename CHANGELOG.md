@@ -6,6 +6,18 @@
 
 ### Changed
 
+- Duplicate detection stores winnowed windows in a dedicated
+  `duplicate_windows` table instead of every stride-1 window inside
+  `file_enrichments.payload_json` (#586). New key
+  `analyzers.duplicates.winnow` (default 25, 1 to 200): any clone of at
+  least `window_size + winnow - 1` tokens (74 at defaults) is still
+  found; clones of 50 to 73 tokens are found only when a stored window
+  falls inside them, and `winnow: 1` restores exhaustive matching.
+  Groups count far fewer entries, since one long clone no longer yields
+  a group per token offset, and duplicate hashes are 16 hex chars
+  instead of 40. Upgrading (schema v12) drops the old payloads, the
+  startup backfill re-derives them, and the first maintenance pass
+  reclaims the space; results are partial until the backfill finishes.
 - Periodic reconcile no longer re-reads the workspace (#585): passes
   skip files whose size and mtime match the index without opening
   them. Startup and one pass every

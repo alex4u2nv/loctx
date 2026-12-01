@@ -260,6 +260,25 @@ CREATE TABLE IF NOT EXISTS project_health (
     PRIMARY KEY (project_id, computed_at)
 );
 
+-- :name schema_v12
+-- Winnowed duplicate windows (#586). One row per selected window. The
+-- WITHOUT ROWID primary key doubles as the hash index used by grouping;
+-- idx_duplicate_windows_file serves per-file replace and project scope.
+-- Rows cascade away with their files row. IF NOT EXISTS so the block is
+-- safe to re-run on a sandbox that walks user_version backwards.
+CREATE TABLE IF NOT EXISTS duplicate_windows (
+    hash INTEGER NOT NULL,
+    file_id TEXT NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    PRIMARY KEY (hash, file_id, start_line)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_duplicate_windows_file ON duplicate_windows(file_id);
+-- Old stride-1 payloads (345 MB on the reference workspace) are dropped,
+-- not converted: they omit filtered windows, so winnowing spans cannot be
+-- rebuilt from them. The startup backfill re-runs the analyzer.
+DELETE FROM file_enrichments WHERE analyzer = 'duplicates';
+
 -- :name pragma_enable_foreign_keys
 PRAGMA foreign_keys = ON;
 
@@ -483,50 +502,47 @@ WHERE analyzer = ?
 ORDER BY file_id;
 
 -- :name find_duplicate_groups_in_project
--- Cross-file duplicate groups within ONE project. Hash-grouped in SQL via
--- json_each so we never materialise every token-window in JS (the old
--- load-all-and-Map approach OOM-aborted the MCP process). Drives from
--- `files` filtered by project_id (uses idx_files_project) and MATERIALIZEs
--- the windows once, so it's fast (~0.2s for a few-hundred-file project vs
--- ~7s for the unscoped/unindexed shape). Returns only members of hashes
--- spanning >= ? distinct files. Params: projectId, minMembers.
+-- Cross-file duplicate groups within ONE project, from the winnowed
+-- duplicate_windows table (#586). Drives from `files` filtered by
+-- project_id (idx_files_project), reaches each file's windows through
+-- idx_duplicate_windows_file, and MATERIALIZEs them once for the HAVING
+-- pass. `hash` is a signed 64-bit INTEGER: printf renders it as hex in
+-- SQL because better-sqlite3 would read it as a lossy double. ORDER BY
+-- names win.hash so it sorts on the integer, not the hex alias. Returns
+-- only members of hashes spanning >= ? distinct files.
+-- Params: projectId, minMembers.
 WITH win AS MATERIALIZED (
-  SELECT fe.file_id AS file_id,
-         json_extract(w.value, '$.hash')       AS hash,
-         json_extract(w.value, '$.startLine')  AS start_line,
-         json_extract(w.value, '$.endLine')    AS end_line
+  SELECT dw.hash, dw.file_id, dw.start_line, dw.end_line
   FROM files f
-  JOIN file_enrichments fe ON fe.file_id = f.file_id
-  JOIN json_each(fe.payload_json, '$.windows') w
+  JOIN duplicate_windows dw ON dw.file_id = f.file_id
   WHERE f.project_id = ?
-    AND fe.analyzer = 'duplicates'
-    AND fe.status = 'complete'
-    AND fe.payload_json IS NOT NULL
 )
-SELECT hash, file_id, start_line, end_line
+SELECT printf('%016x', hash) AS hash, file_id, start_line, end_line
 FROM win
 WHERE hash IN (SELECT hash FROM win GROUP BY hash HAVING COUNT(DISTINCT file_id) >= ?)
-ORDER BY hash, file_id, start_line;
+ORDER BY win.hash, file_id, start_line;
 
 -- :name find_duplicate_groups_all
--- Workspace-wide variant (no project scope). Bounded in JS memory like the
--- scoped query, but inherently expensive on large workspaces — the MCP
--- tool steers callers toward `path` for this reason. Params: minMembers.
-WITH win AS MATERIALIZED (
-  SELECT fe.file_id AS file_id,
-         json_extract(w.value, '$.hash')       AS hash,
-         json_extract(w.value, '$.startLine')  AS start_line,
-         json_extract(w.value, '$.endLine')    AS end_line
-  FROM file_enrichments fe
-  JOIN json_each(fe.payload_json, '$.windows') w
-  WHERE fe.analyzer = 'duplicates'
-    AND fe.status = 'complete'
-    AND fe.payload_json IS NOT NULL
+-- Workspace-wide variant (no project scope). Streams the primary key in
+-- hash order; same hex rendering as the scoped query. Params: minMembers.
+SELECT printf('%016x', hash) AS hash, file_id, start_line, end_line
+FROM duplicate_windows
+WHERE hash IN (
+  SELECT hash FROM duplicate_windows GROUP BY hash HAVING COUNT(DISTINCT file_id) >= ?
 )
-SELECT hash, file_id, start_line, end_line
-FROM win
-WHERE hash IN (SELECT hash FROM win GROUP BY hash HAVING COUNT(DISTINCT file_id) >= ?)
-ORDER BY hash, file_id, start_line;
+ORDER BY duplicate_windows.hash, file_id, start_line;
+
+-- :name insert_duplicate_window
+-- OR IGNORE: two selected windows with identical tokens can start on the
+-- same line, which would collide on the primary key.
+INSERT OR IGNORE INTO duplicate_windows (hash, file_id, start_line, end_line)
+VALUES (?, ?, ?, ?);
+
+-- :name delete_duplicate_windows_for_file
+DELETE FROM duplicate_windows WHERE file_id = ?;
+
+-- :name file_exists
+SELECT 1 AS ok FROM files WHERE file_id = ?;
 
 -- Skip-rule cleanup (#547): when an analyzer's buildTask now returns
 -- null for a file that has a stored row (e.g. license files after the

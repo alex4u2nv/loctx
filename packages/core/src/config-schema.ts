@@ -397,6 +397,16 @@ export const CONFIG_SCHEMA: ReadonlyArray<SectionSchema> = Object.freeze([
         max: 1000,
       },
       {
+        key: "analyzers.duplicates.winnow",
+        yamlPath: ["analyzers", "duplicates", "winnow"],
+        label: "winnow",
+        help: "Winnowing window in consecutive token windows. Stores 1 window in ~13 at 25; any clone of window_size + winnow - 1 tokens is still found. 1 stores every window.",
+        type: "int",
+        default: 25,
+        min: 1,
+        max: 200,
+      },
+      {
         key: "analyzers.duplicates.semantic",
         yamlPath: ["analyzers", "duplicates", "semantic"],
         label: "semantic",

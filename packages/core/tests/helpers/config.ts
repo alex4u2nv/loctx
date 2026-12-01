@@ -52,6 +52,7 @@ export function makeTestConfig(
         enabled: false,
         windowSize: 50,
         minUniqueTokens: 15,
+        winnow: 25,
         semantic: false,
         semanticThreshold: 92,
         semanticMaxChunks: 3000,

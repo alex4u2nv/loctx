@@ -39,6 +39,7 @@ export {
   type DuplicatesPayload,
   type DuplicateWindow,
   isLicenseLikePath,
+  winnowPositions,
 } from "./duplicates.js";
 export {
   HEALTH_QUIET_MS,

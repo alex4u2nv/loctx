@@ -3,7 +3,11 @@
  *
  * No external dependency — token-window hashing in pure TypeScript.
  * Tokenises file content, slides a window of W tokens, hashes each
- * window. Persisted per-file via the standard enrichment queue. The
+ * window, then keeps a winnowed subset (#586): the minimum hash in every
+ * run of `winnow` consecutive windows. Any clone at least
+ * `windowSize + winnow - 1` tokens long selects the same window in both
+ * files, at a fraction of the rows. Persisted per-file into the
+ * `duplicate_windows` table via the enrichment queue. The
  * cross-file collision step lives in the StateStore so we don't pay
  * an N² cost during indexing; aggregation runs on demand when an
  * agent or the CLI asks for duplicate groups.
@@ -19,7 +23,7 @@
 
 import { createHash } from "node:crypto";
 
-export const DUPLICATES_VERSION = 2; // v2: license-like files skipped
+export const DUPLICATES_VERSION = 3; // v3: winnowed windows, stored in duplicate_windows
 
 /**
  * License texts are identical across packages by DESIGN — flagging
@@ -33,22 +37,22 @@ export function isLicenseLikePath(path: string): boolean {
 }
 
 export interface DuplicateWindow {
-  /** Hex-encoded sha1 of the joined token sequence. */
-  readonly hash: string;
+  /** First 8 bytes of the window's SHA-1 as a signed 64-bit integer. */
+  readonly hash: bigint;
   /** First file line (1-based, inclusive) covered by the window. */
   readonly startLine: number;
   /** Last file line (1-based, inclusive) covered by the window. */
   readonly endLine: number;
-  /** Distinct token count in the window. Used to reject low-signal windows. */
-  readonly uniqueTokens: number;
-  /** Window length in tokens. Constant per run; carried for convenience. */
-  readonly length: number;
 }
 
 export interface DuplicatesPayload {
+  /** Winnowed selection, in token-position order. */
   readonly windows: ReadonlyArray<DuplicateWindow>;
   readonly windowSize: number;
   readonly minUniqueTokens: number;
+  readonly winnow: number;
+  /** Windows that passed the filters before winnowing. */
+  readonly candidateWindows: number;
 }
 
 export interface DuplicatesOptions {
@@ -62,12 +66,15 @@ export interface DuplicatesOptions {
    * generated boilerplate or repeated punctuation).
    */
   readonly maxDominantTokenShare?: number;
+  /** Winnowing window in consecutive window hashes. 1 keeps every window. */
+  readonly winnow?: number;
 }
 
 const DEFAULT_OPTS: Required<DuplicatesOptions> = {
   windowSize: 50,
   minUniqueTokens: 15,
   maxDominantTokenShare: 0.6,
+  winnow: 25,
 };
 
 /**
@@ -79,30 +86,72 @@ export function computeDuplicateWindows(
   opts: DuplicatesOptions = {},
 ): DuplicatesPayload {
   const cfg = { ...DEFAULT_OPTS, ...opts };
+  const winnow = Math.max(1, Math.floor(cfg.winnow));
   const tokens = tokenize(content);
-  const windows: DuplicateWindow[] = [];
-
+  // One slot per stride-1 window position. Filtered windows keep their
+  // slot as null (never selectable): dropping them would shift the
+  // winnowing spans and break the detection guarantee.
+  const hashes: Array<bigint | null> = [];
   for (let i = 0; i + cfg.windowSize <= tokens.length; i += 1) {
-    const slice = tokens.slice(i, i + cfg.windowSize);
-    const counts = countTokens(slice.map((t) => t.value));
-    const distinct = counts.size;
-    if (distinct < cfg.minUniqueTokens) continue;
-    const dominant = highestShare(counts, slice.length);
-    if (dominant > cfg.maxDominantTokenShare) continue;
-    windows.push({
-      hash: hashTokens(slice.map((t) => t.value)),
-      startLine: slice[0]?.line ?? 1,
-      endLine: slice[slice.length - 1]?.line ?? 1,
-      uniqueTokens: distinct,
-      length: cfg.windowSize,
-    });
+    const values = tokens.slice(i, i + cfg.windowSize).map((t) => t.value);
+    const counts = countTokens(values);
+    const passes =
+      counts.size >= cfg.minUniqueTokens &&
+      highestShare(counts, values.length) <= cfg.maxDominantTokenShare;
+    hashes.push(passes ? hashTokens(values) : null);
   }
+
+  const windows = winnowPositions(hashes, winnow).map((i) =>
+    Object.freeze({
+      hash: hashes[i] as bigint,
+      startLine: tokens[i]?.line ?? 1,
+      endLine: tokens[i + cfg.windowSize - 1]?.line ?? 1,
+    }),
+  );
 
   return Object.freeze({
     windows: Object.freeze(windows),
     windowSize: cfg.windowSize,
     minUniqueTokens: cfg.minUniqueTokens,
+    winnow,
+    candidateWindows: hashes.filter((h) => h !== null).length,
   });
+}
+
+/**
+ * Robust winnowing (Schleimer et al.) over per-position window hashes.
+ * For each span of `w` consecutive positions, select the position of the
+ * minimum non-null hash, rightmost on ties; a span of only nulls selects
+ * nothing. With `0 < n < w` the whole input is one span. Returns each
+ * selected position once, ascending. `bigint` comparison matches SQLite's
+ * signed INTEGER order.
+ *
+ * Monotonic deque, O(n): the deque holds positions with strictly
+ * increasing hashes, so its head is the span minimum. A new hash evicts
+ * every tail entry >= it, which is what makes ties resolve rightmost.
+ */
+export function winnowPositions(hashes: ReadonlyArray<bigint | null>, w: number): number[] {
+  const n = hashes.length;
+  if (n === 0) return [];
+  const span = Math.min(Math.max(1, Math.floor(w)), n);
+  const deque: number[] = [];
+  let head = 0;
+  const out: number[] = [];
+  for (let i = 0; i < n; i += 1) {
+    const h = hashes[i];
+    if (h !== null && h !== undefined) {
+      while (deque.length > head && (hashes[deque[deque.length - 1] as number] as bigint) >= h) {
+        deque.pop();
+      }
+      deque.push(i);
+    }
+    const spanStart = i - span + 1;
+    if (spanStart < 0) continue;
+    while (deque.length > head && (deque[head] as number) < spanStart) head += 1;
+    const pick = deque[head];
+    if (pick !== undefined && pick !== out[out.length - 1]) out.push(pick);
+  }
+  return out;
 }
 
 interface TokenWithLine {
@@ -147,6 +196,11 @@ function highestShare(counts: ReadonlyMap<string, number>, total: number): numbe
   return total === 0 ? 0 : max / total;
 }
 
-function hashTokens(tokens: ReadonlyArray<string>): string {
-  return createHash("sha1").update(tokens.join("\x00"), "utf-8").digest("hex");
+/**
+ * First 8 bytes of the SHA-1 as a signed 64-bit integer: fits a SQLite
+ * INTEGER with no loss, and its hex form is the first 16 hex chars of
+ * the pre-#586 40-char hash.
+ */
+function hashTokens(tokens: ReadonlyArray<string>): bigint {
+  return createHash("sha1").update(tokens.join("\x00"), "utf-8").digest().readBigInt64BE(0);
 }

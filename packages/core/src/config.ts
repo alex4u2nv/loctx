@@ -186,6 +186,13 @@ export interface DuplicatesAnalyzerConfig {
   /** Minimum distinct tokens required for a window to count. Filters boilerplate. */
   readonly minUniqueTokens: number;
   /**
+   * Winnowing window in consecutive token windows (#586). Only the
+   * minimum hash of every `winnow` consecutive windows is stored; any
+   * clone of `windowSize + winnow - 1` tokens or more is still found.
+   * 1 stores every window (pre-#586 behaviour).
+   */
+  readonly winnow: number;
+  /**
    * Include embedding-based near-duplicate groups in `find_duplicates`
    * (#523). Query-time only — reads vectors the index already stores;
    * nothing extra runs during indexing. Off by default in v1.
@@ -399,6 +406,7 @@ const DEFAULT_ANALYZERS: AnalyzerConfig = Object.freeze({
     enabled: true,
     windowSize: 50,
     minUniqueTokens: 15,
+    winnow: 25,
     semantic: false,
     semanticThreshold: 92,
     semanticMaxChunks: 3000,
@@ -781,6 +789,7 @@ function mergeAnalyzers(
         { key: "enabled", kind: "bool" },
         { key: "windowSize", kind: "int" },
         { key: "minUniqueTokens", kind: "int" },
+        { key: "winnow", kind: "int" },
         { key: "semantic", kind: "bool" },
         { key: "semanticThreshold", kind: "int" },
         { key: "semanticMaxChunks", kind: "int" },

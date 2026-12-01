@@ -22,6 +22,7 @@ import {
   computeDuplicateWindows,
   DEFINITIONS_VERSION,
   DUPLICATES_VERSION,
+  type DuplicatesPayload,
   detectAstGrep,
   detectLizard,
   detectSemgrep,
@@ -72,6 +73,7 @@ import { applyNetworkSettings } from "./network.js";
 import { WorkspaceSearcher } from "./retrieval/index.js";
 import {
   createVectorStore,
+  type FileEnrichmentRow,
   type ProjectHealthSnapshot,
   StateStore,
   type VectorStore,
@@ -239,6 +241,16 @@ export interface AnalyzerDescriptor {
    * file is out of scope (e.g. definitions' glob/schema filter).
    */
   readonly buildTask: (config: Config, params: AnalyzerEnqueueParams) => AnalyzerTask | null;
+  /**
+   * Custom persistence for analyzers whose results do not fit
+   * payload_json. Receives the row without payloadJson. Default:
+   * JSON.stringify(payload) into upsertFileEnrichment.
+   */
+  readonly persist?: (
+    state: StateStore,
+    row: Omit<FileEnrichmentRow, "payloadJson">,
+    payload: unknown,
+  ) => void;
 }
 
 export const ANALYZERS: ReadonlyArray<AnalyzerDescriptor> = [
@@ -272,6 +284,7 @@ export const ANALYZERS: ReadonlyArray<AnalyzerDescriptor> = [
       const dupOpts = {
         windowSize: config.analyzers.duplicates.windowSize,
         minUniqueTokens: config.analyzers.duplicates.minUniqueTokens,
+        winnow: config.analyzers.duplicates.winnow,
       };
       return analyzerTaskMeta({
         fileId,
@@ -283,6 +296,28 @@ export const ANALYZERS: ReadonlyArray<AnalyzerDescriptor> = [
         // CPU-only pass over the file body; the queue caps concurrency.
         run: async () => computeDuplicateWindows(readFileSync(absPath, "utf-8"), dupOpts),
       });
+    },
+    // Windows go to the duplicate_windows table (#586), not payload_json:
+    // their bigint hashes can't be JSON.stringify'd, and the table is what
+    // grouping reads. The enrichment row keeps a small summary. A failed
+    // run passes no windows, which clears the file's previous rows.
+    persist: (state, row, payload) => {
+      const p = row.status === "complete" ? (payload as DuplicatesPayload) : null;
+      state.replaceDuplicateWindows(
+        p === null
+          ? row
+          : {
+              ...row,
+              payloadJson: JSON.stringify({
+                windowSize: p.windowSize,
+                minUniqueTokens: p.minUniqueTokens,
+                winnow: p.winnow,
+                candidateWindows: p.candidateWindows,
+                storedWindows: p.windows.length,
+              }),
+            },
+        p?.windows ?? [],
+      );
     },
   },
   {
@@ -415,6 +450,11 @@ export const ANALYZERS: ReadonlyArray<AnalyzerDescriptor> = [
     },
   },
 ];
+
+/** ANALYZERS by name, for the result sink's per-analyzer `persist` lookup. */
+const ANALYZERS_BY_NAME: ReadonlyMap<string, AnalyzerDescriptor> = new Map(
+  ANALYZERS.map((a) => [a.name, a]),
+);
 
 /** `only` filter for the lizard→quality catch-up re-enqueue. */
 const QUALITY_ONLY: ReadonlySet<string> = new Set(["quality"]);
@@ -593,17 +633,25 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
       if (r.status === "complete" || r.status === "failed") {
         analyzerEvents.record(meta.analyzer, meta.project.id, r.status);
       }
-      state.upsertFileEnrichment({
+      const row: Omit<FileEnrichmentRow, "payloadJson"> = {
         fileId: meta.fileId,
         analyzer: meta.analyzer,
         analyzerVersion: meta.analyzerVersion,
         contentSha: meta.contentSha,
         status: r.status === "complete" ? "complete" : "failed",
-        ...(r.payload !== undefined ? { payloadJson: JSON.stringify(r.payload) } : {}),
         ...(r.error !== undefined ? { error: r.error } : {}),
         enqueuedAt: r.enqueuedAt,
         completedAt: r.completedAt,
-      });
+      };
+      const persist = ANALYZERS_BY_NAME.get(meta.analyzer)?.persist;
+      if (persist !== undefined) {
+        persist(state, row, r.payload);
+      } else {
+        state.upsertFileEnrichment({
+          ...row,
+          ...(r.payload !== undefined ? { payloadJson: JSON.stringify(r.payload) } : {}),
+        });
+      }
       health.schedule(meta.project);
       // Precision catch-up (#522): quality's pure-JS pass usually beats
       // the lizard subprocess, runs degraded (no CCN escalation, coarse
