@@ -6,6 +6,23 @@
 
 ### Changed
 
+- `lizard`, `semgrep` and `ast-grep` run once per batch of files instead
+  of once per file (#591). The enrichment queue groups waiting tasks
+  with the same analyzer, project and effective config into one
+  invocation of up to `analyzers.batch_size` files (new key, default
+  50, 1 to 500, 1 = off; hot reload applies to tasks enqueued after the
+  change). A backfill of N files now launches about N / 50 processes
+  per tool: on 97 source files, lizard went from 97 processes and 7.9 s
+  to 2 and 0.4 s, semgrep from 97 and 130 s to 2 and 3.5 s, ast-grep
+  from 97 and 1.5 s to 2 and 0.1 s. Every file still gets its own
+  enrichment row with the same payload as a per-file run. A lone task
+  still runs on its own. A batch takes one concurrency slot, with a
+  timeout of the per-task timeout plus 2 s per extra file, capped at 10
+  times the per-task timeout. When a batch fails (non-zero exit,
+  unparseable output, timeout), each file in it re-runs on its own.
+  semgrep batches skip files deleted since they were queued and mark
+  them failed. The queue now starts work on the next tick rather than
+  inside `enqueue`, so a burst is fully queued before batches form.
 - The daemon bounds its CPU and waits for mains power for background
   upkeep (#590). The local model's ONNX session now uses
   `embedding.threads` intra-op threads (new key, default 0 = half the
@@ -83,6 +100,15 @@
 
 ### Fixed
 
+- ast-grep no longer marks a file failed when it has an error-severity
+  match (#591). ast-grep exits 1 in that case while still printing the
+  full JSON result; loctx now stores those findings as a complete row.
+  Exit 1 counts as success only when stdout is a valid match list with
+  at least one error-level match; any other exit code, or empty or
+  non-JSON output, still fails. Rows that failed this way are retried
+  by the next startup backfill, which re-runs every file without a
+  `complete` row. ast-grep findings are now sorted by line and rule,
+  because the tool's own match order changes from run to run.
 - SQLite WAL growth (#582): the WAL is capped at 64 MB and truncated on
   clean shutdown; it previously kept its high-water size indefinitely.
 - Deleting a file or project now removes its analyzer enrichment rows

@@ -1,0 +1,8 @@
+rules:
+  - id: no-eval
+    languages: [typescript]
+    severity: WARNING
+    message: Avoid eval()
+    metadata:
+      category: security
+    pattern: eval(...)

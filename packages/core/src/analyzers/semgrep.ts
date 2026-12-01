@@ -22,7 +22,10 @@
  * names, `start_line`/`end_line` instead of nested `start.line`.
  */
 
+import { existsSync } from "node:fs";
 import { execFileBackground } from "../proc.js";
+import { BATCH_MAX_BUFFER, groupByTarget } from "./batch.js";
+import type { BatchOutcome } from "./queue.js";
 import {
   capFindings,
   detectCommand,
@@ -55,32 +58,47 @@ export interface RunSemgrepOptions {
   readonly timeoutMs?: number;
 }
 
+/** Local rule dirs when configured, else the registry fallback, else none. */
+function semgrepConfigs(opts: RunSemgrepOptions): ReadonlyArray<string> {
+  // Use explicit rule dirs when configured; otherwise fall back to the
+  // registry pack (curated community rules) so "installed, no rules" still
+  // produces findings. Only inert when both are empty.
+  return opts.ruleDirs.length > 0
+    ? opts.ruleDirs
+    : opts.registryConfig
+      ? [opts.registryConfig]
+      : [];
+}
+
+function semgrepArgs(configs: ReadonlyArray<string>, targets: ReadonlyArray<string>): string[] {
+  return [
+    "--json",
+    "--quiet",
+    "--metrics=off",
+    ...configs.flatMap((c) => ["--config", c]),
+    ...targets,
+  ];
+}
+
+function emptySemgrepResult(): RulePackFileResult {
+  return Object.freeze({
+    analyzer: "semgrep",
+    toolVersion: "",
+    findings: Object.freeze<RulePackFinding[]>([]),
+  });
+}
+
 export async function runSemgrep(
   filePath: string,
   opts: RunSemgrepOptions,
   signal?: AbortSignal,
 ): Promise<RulePackFileResult> {
-  // Use explicit rule dirs when configured; otherwise fall back to the
-  // registry pack (curated community rules) so "installed, no rules" still
-  // produces findings. Only inert when both are empty.
-  const configs =
-    opts.ruleDirs.length > 0 ? opts.ruleDirs : opts.registryConfig ? [opts.registryConfig] : [];
-  if (configs.length === 0) {
-    return Object.freeze({
-      analyzer: "semgrep",
-      toolVersion: "",
-      findings: Object.freeze<RulePackFinding[]>([]),
-    });
-  }
-  const args = ["--json", "--quiet", "--metrics=off"];
-  for (const cfg of configs) {
-    args.push("--config", cfg);
-  }
-  args.push(filePath);
+  const configs = semgrepConfigs(opts);
+  if (configs.length === 0) return emptySemgrepResult();
   // `signal` wires the queue's per-task abort through to the child
   // process so a timeout actually kills semgrep instead of letting it
   // keep running off-thread (#197).
-  const { stdout } = await execFileBackground(opts.command, args, {
+  const { stdout } = await execFileBackground(opts.command, semgrepArgs(configs, [filePath]), {
     timeout: opts.timeoutMs ?? 30_000,
     maxBuffer: 16 * 1024 * 1024,
     ...(signal !== undefined ? { signal } : {}),
@@ -88,8 +106,55 @@ export async function runSemgrep(
   return parseSemgrepJson(stdout, opts.maxFindingsPerFile);
 }
 
-interface SemgrepJsonResult {
+/**
+ * Run semgrep once over many files (#591). semgrep fails the whole run
+ * (exit 2, "Invalid scanning root") when any target is missing, so
+ * missing targets are dropped first and reported failed. A non-zero
+ * exit or unparseable stdout rejects, which sends the batch to the
+ * queue's per-file fallback; unlike the single-file parser, malformed
+ * JSON is never read as zero findings here. The findings cap applies
+ * per file after the split.
+ */
+export async function runSemgrepBatch(
+  files: ReadonlyArray<string>,
+  opts: RunSemgrepOptions & { readonly timeoutMs: number },
+  signal?: AbortSignal,
+): Promise<ReadonlyMap<string, BatchOutcome>> {
+  const configs = semgrepConfigs(opts);
+  if (configs.length === 0) {
+    return new Map(
+      files.map((f): [string, BatchOutcome] => [f, { ok: true, payload: emptySemgrepResult() }]),
+    );
+  }
+  const present: string[] = [];
+  const out = new Map<string, BatchOutcome>();
+  for (const f of files) {
+    if (existsSync(f)) present.push(f);
+    else out.set(f, { ok: false, error: `file no longer exists: ${f}` });
+  }
+  if (present.length === 0) return out;
+  const { stdout } = await execFileBackground(opts.command, semgrepArgs(configs, present), {
+    timeout: opts.timeoutMs,
+    maxBuffer: BATCH_MAX_BUFFER,
+    ...(signal !== undefined ? { signal } : {}),
+  });
+  const parsed = JSON.parse(stdout) as SemgrepJsonOutput;
+  const toolVersion = typeof parsed.version === "string" ? parsed.version : "";
+  const grouped = groupByTarget("semgrep", present, parsed.results ?? [], (r) =>
+    typeof r.path === "string" ? r.path : "",
+  );
+  for (const f of present) {
+    out.set(f, {
+      ok: true,
+      payload: parseSemgrepResults(grouped.get(f) ?? [], toolVersion, opts.maxFindingsPerFile),
+    });
+  }
+  return out;
+}
+
+export interface SemgrepJsonResult {
   check_id?: unknown;
+  path?: unknown;
   start?: { line?: unknown } | unknown;
   end?: { line?: unknown } | unknown;
   start_line?: unknown;
@@ -111,15 +176,20 @@ export function parseSemgrepJson(json: string, cap: number): RulePackFileResult 
   try {
     parsed = JSON.parse(json) as SemgrepJsonOutput;
   } catch {
-    return Object.freeze({
-      analyzer: "semgrep",
-      toolVersion: "",
-      findings: Object.freeze<RulePackFinding[]>([]),
-    });
+    return emptySemgrepResult();
   }
   const toolVersion = typeof parsed.version === "string" ? parsed.version : "";
+  return parseSemgrepResults(parsed.results ?? [], toolVersion, cap);
+}
+
+/** Findings for one file's slice of semgrep's `results` (#591), capped. */
+export function parseSemgrepResults(
+  results: ReadonlyArray<SemgrepJsonResult>,
+  toolVersion: string,
+  cap: number,
+): RulePackFileResult {
   const out: RulePackFinding[] = [];
-  for (const r of parsed.results ?? []) {
+  for (const r of results) {
     const ruleId = typeof r.check_id === "string" ? r.check_id : "";
     if (ruleId === "") continue;
     const lineFrom = pickLine(r.start, r.start_line);

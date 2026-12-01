@@ -49,6 +49,7 @@ export function makeTestConfig(
       backgroundEnabled: false,
       concurrency: 2,
       perTaskTimeoutMs: 60_000,
+      batchSize: 50,
       lizard: Object.freeze({ enabled: false, command: "lizard" }),
       duplicates: Object.freeze({
         enabled: false,

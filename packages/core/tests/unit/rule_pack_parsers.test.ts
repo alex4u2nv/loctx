@@ -6,8 +6,34 @@
  * captured from real runs (versions 1.x of each tool).
  */
 
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { parseAstGrepJson, parseSemgrepJson } from "../../src/analyzers/index.js";
+import {
+  type AstGrepMatch,
+  parseAstGrepJson,
+  parseAstGrepMatches,
+} from "../../src/analyzers/ast-grep.js";
+import {
+  parseSemgrepJson,
+  parseSemgrepResults,
+  type SemgrepJsonResult,
+} from "../../src/analyzers/semgrep.js";
+import {
+  FIXTURE_FILES,
+  RECORDED_TARGETS,
+  recordedBatch,
+  recordedSingle,
+} from "../helpers/analyzer-fixtures.js";
+
+/** Group items by resolved path, the way the batch runners split output. */
+function byPath<T>(items: ReadonlyArray<T>, pathOf: (t: T) => unknown): Map<string, T[]> {
+  const out = new Map<string, T[]>();
+  for (const item of items) {
+    const key = resolve(String(pathOf(item)));
+    out.set(key, [...(out.get(key) ?? []), item]);
+  }
+  return out;
+}
 
 describe("parseSemgrepJson", () => {
   it("normalises a single result with nested start/end and metadata", () => {
@@ -143,5 +169,66 @@ describe("parseAstGrepJson", () => {
   it("returns an empty result for malformed JSON", () => {
     const out = parseAstGrepJson("not json", 50);
     expect(out.findings).toHaveLength(0);
+  });
+});
+
+describe("batch splitting matches the single-file path (#591)", () => {
+  it("semgrep: each file's slice of the recorded batch equals its single-file payload", () => {
+    const batch = JSON.parse(recordedBatch("semgrep")) as {
+      version: string;
+      results: SemgrepJsonResult[];
+    };
+    const grouped = byPath(batch.results, (r) => r.path);
+    let findings = 0;
+    FIXTURE_FILES.forEach((name, i) => {
+      const target = RECORDED_TARGETS[i] ?? "";
+      const fromBatch = parseSemgrepResults(grouped.get(resolve(target)) ?? [], batch.version, 50);
+      const single = parseSemgrepJson(recordedSingle("semgrep", name), 50);
+      expect(JSON.stringify(fromBatch)).toBe(JSON.stringify(single));
+      findings += single.findings.length;
+    });
+    // The recording has findings in two of the three files.
+    expect(findings).toBe(2);
+  });
+
+  it("ast-grep: each file's slice of the recorded batch equals its single-file payload", () => {
+    const batch = JSON.parse(recordedBatch("astgrep")) as AstGrepMatch[];
+    const grouped = byPath(batch, (m) => m.file);
+    let findings = 0;
+    FIXTURE_FILES.forEach((name, i) => {
+      const target = RECORDED_TARGETS[i] ?? "";
+      const fromBatch = parseAstGrepMatches(grouped.get(resolve(target)) ?? [], 50);
+      const single = parseAstGrepJson(recordedSingle("astgrep", name), 50);
+      expect(JSON.stringify(fromBatch)).toBe(JSON.stringify(single));
+      findings += single.findings.length;
+    });
+    expect(findings).toBe(3);
+  });
+
+  it("semgrep: the cap applies per file after the split", () => {
+    const result = (path: string, line: number): SemgrepJsonResult => ({
+      check_id: "r",
+      path,
+      start: { line },
+      end: { line },
+      extra: { message: "m", severity: "WARNING" },
+    });
+    const many = Array.from({ length: 5 }, (_, i) => result("/p/a.ts", i + 1));
+    const grouped = byPath([...many, result("/p/b.ts", 1)], (r) => r.path);
+    expect(parseSemgrepResults(grouped.get("/p/a.ts") ?? [], "1", 2).findings).toHaveLength(2);
+    expect(parseSemgrepResults(grouped.get("/p/b.ts") ?? [], "1", 2).findings).toHaveLength(1);
+  });
+
+  it("ast-grep: the cap applies per file after the split", () => {
+    const match = (file: string, line: number): AstGrepMatch => ({
+      file,
+      ruleId: "r",
+      severity: "warning",
+      range: { start: { line }, end: { line } },
+    });
+    const many = Array.from({ length: 5 }, (_, i) => match("/p/a.ts", i));
+    const grouped = byPath([...many, match("/p/b.ts", 0)], (m) => m.file);
+    expect(parseAstGrepMatches(grouped.get("/p/a.ts") ?? [], 2).findings).toHaveLength(2);
+    expect(parseAstGrepMatches(grouped.get("/p/b.ts") ?? [], 2).findings).toHaveLength(1);
   });
 });

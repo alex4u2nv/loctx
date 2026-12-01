@@ -60,6 +60,7 @@ maintenance:
 # (and, for the rule-pack scanners, until you point them at rule_dirs).
 analyzers:
   background_enabled: true
+  # batch_size: 50             # files per lizard/semgrep/ast-grep process; 1 = off
   duplicates:
     enabled: true
   lizard:

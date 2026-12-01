@@ -3,8 +3,10 @@ export {
   bundledAstGrepRulesDir,
   detectAstGrep,
   parseAstGrepJson,
+  parseAstGrepMatches,
   type RunAstGrepOptions,
   runAstGrep,
+  runAstGrepBatch,
   sgConfigForRuleDirs,
 } from "./ast-grep.js";
 export {
@@ -63,7 +65,9 @@ export {
   type LizardFileResult,
   type LizardFunctionMetric,
   parseLizardCsv,
+  parseLizardCsvBatch,
   runLizard,
+  runLizardBatch,
 } from "./lizard.js";
 export {
   computeQualityFindings,
@@ -115,6 +119,11 @@ export {
   serializeBaseline,
 } from "./quality-suppressions.js";
 export {
+  BATCH_PER_EXTRA_FILE_MS,
+  BATCH_TIMEOUT_CAP,
+  type BatchOutcome,
+  type BatchSpec,
+  batchTimeoutMs,
   EnrichmentQueue,
   type EnrichmentQueueOptions,
   type EnrichmentResult,
@@ -139,8 +148,10 @@ export {
 export {
   detectSemgrep,
   parseSemgrepJson,
+  parseSemgrepResults,
   type RunSemgrepOptions,
   runSemgrep,
+  runSemgrepBatch,
   SEMGREP_VERSION,
 } from "./semgrep.js";
 export { dot, round4, toUnit } from "./vector-math.js";

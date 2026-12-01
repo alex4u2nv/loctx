@@ -245,3 +245,25 @@ describe("analyzers.duplicates.winnow (#586)", () => {
     expect(config.sources["analyzers.duplicates.winnow"]).toBe("global");
   });
 });
+
+describe("analyzers.batch_size (#591)", () => {
+  it("defaults to 50", () => {
+    const config = loadConfig({ configPath });
+    expect(config.analyzers.batchSize).toBe(50);
+    expect(config.sources["analyzers.batchSize"]).toBe("default");
+  });
+
+  it("reads a yaml override; 1 disables batching", () => {
+    writeFileSync(configPath, "analyzers:\n  batch_size: 1\n", "utf-8");
+    const config = loadConfig({ configPath });
+    expect(config.analyzers.batchSize).toBe(1);
+    expect(config.sources["analyzers.batchSize"]).toBe("global");
+  });
+
+  it("clamps 0 to 1 and anything above 500 to 500", () => {
+    writeFileSync(configPath, "analyzers:\n  batch_size: 0\n", "utf-8");
+    expect(loadConfig({ configPath }).analyzers.batchSize).toBe(1);
+    writeFileSync(configPath, "analyzers:\n  batch_size: 5000\n", "utf-8");
+    expect(loadConfig({ configPath }).analyzers.batchSize).toBe(500);
+  });
+});

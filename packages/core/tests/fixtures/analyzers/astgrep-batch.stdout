@@ -1,0 +1,223 @@
+[
+{
+  "text": "debugger",
+  "range": {
+    "byteOffset": {
+      "start": 204,
+      "end": 212
+    },
+    "start": {
+      "line": 10,
+      "column": 2
+    },
+    "end": {
+      "line": 10,
+      "column": 10
+    }
+  },
+  "file": "/work/fixture/src/alpha.ts",
+  "lines": "  debugger;",
+  "charCount": {
+    "leading": 2,
+    "trailing": 1
+  },
+  "language": "TypeScript",
+  "ruleId": "loctx-no-debugger-ts",
+  "severity": "warning",
+  "note": null,
+  "message": "Leftover `debugger` statement — remove before committing.",
+  "labels": [
+    {
+      "text": "debugger",
+      "range": {
+        "byteOffset": {
+          "start": 204,
+          "end": 212
+        },
+        "start": {
+          "line": 10,
+          "column": 2
+        },
+        "end": {
+          "line": 10,
+          "column": 10
+        }
+      },
+      "style": "primary"
+    }
+  ]
+},
+{
+  "text": "describe.only(\"greet\", () => {\n  it(\"works\", () => {\n    greet(\"x\");\n  });\n})",
+  "range": {
+    "byteOffset": {
+      "start": 114,
+      "end": 191
+    },
+    "start": {
+      "line": 5,
+      "column": 0
+    },
+    "end": {
+      "line": 9,
+      "column": 2
+    }
+  },
+  "file": "/work/fixture/src/with space.ts",
+  "lines": "describe.only(\"greet\", () => {\n  it(\"works\", () => {\n    greet(\"x\");\n  });\n});",
+  "charCount": {
+    "leading": 0,
+    "trailing": 1
+  },
+  "language": "TypeScript",
+  "metaVariables": {
+    "single": {
+      "SUITE": {
+        "text": "describe",
+        "range": {
+          "byteOffset": {
+            "start": 114,
+            "end": 122
+          },
+          "start": {
+            "line": 5,
+            "column": 0
+          },
+          "end": {
+            "line": 5,
+            "column": 8
+          }
+        }
+      }
+    },
+    "multi": {
+      "ARGS": [
+        {
+          "text": "\"greet\"",
+          "range": {
+            "byteOffset": {
+              "start": 128,
+              "end": 135
+            },
+            "start": {
+              "line": 5,
+              "column": 14
+            },
+            "end": {
+              "line": 5,
+              "column": 21
+            }
+          }
+        },
+        {
+          "text": ",",
+          "range": {
+            "byteOffset": {
+              "start": 135,
+              "end": 136
+            },
+            "start": {
+              "line": 5,
+              "column": 21
+            },
+            "end": {
+              "line": 5,
+              "column": 22
+            }
+          }
+        },
+        {
+          "text": "() => {\n  it(\"works\", () => {\n    greet(\"x\");\n  });\n}",
+          "range": {
+            "byteOffset": {
+              "start": 137,
+              "end": 190
+            },
+            "start": {
+              "line": 5,
+              "column": 23
+            },
+            "end": {
+              "line": 9,
+              "column": 1
+            }
+          }
+        }
+      ]
+    },
+    "transformed": {}
+  },
+  "ruleId": "loctx-no-focused-test-ts",
+  "severity": "error",
+  "note": null,
+  "message": "Focused test (`.only`) left in — it disables the rest of the suite.",
+  "labels": [
+    {
+      "text": "describe.only(\"greet\", () => {\n  it(\"works\", () => {\n    greet(\"x\");\n  });\n})",
+      "range": {
+        "byteOffset": {
+          "start": 114,
+          "end": 191
+        },
+        "start": {
+          "line": 5,
+          "column": 0
+        },
+        "end": {
+          "line": 9,
+          "column": 2
+        }
+      },
+      "style": "primary"
+    }
+  ]
+},
+{
+  "text": "debugger",
+  "range": {
+    "byteOffset": {
+      "start": 68,
+      "end": 76
+    },
+    "start": {
+      "line": 1,
+      "column": 2
+    },
+    "end": {
+      "line": 1,
+      "column": 10
+    }
+  },
+  "file": "/work/fixture/src/with space.ts",
+  "lines": "  debugger;",
+  "charCount": {
+    "leading": 2,
+    "trailing": 1
+  },
+  "language": "TypeScript",
+  "ruleId": "loctx-no-debugger-ts",
+  "severity": "warning",
+  "note": null,
+  "message": "Leftover `debugger` statement — remove before committing.",
+  "labels": [
+    {
+      "text": "debugger",
+      "range": {
+        "byteOffset": {
+          "start": 68,
+          "end": 76
+        },
+        "start": {
+          "line": 1,
+          "column": 2
+        },
+        "end": {
+          "line": 1,
+          "column": 10
+        }
+      },
+      "style": "primary"
+    }
+  ]
+}
+]

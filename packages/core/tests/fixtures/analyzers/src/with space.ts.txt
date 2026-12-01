@@ -1,0 +1,10 @@
+export function greet(name: string, greeting = "hello"): string {
+  debugger;
+  return `${greeting}, ${name}`;
+}
+
+describe.only("greet", () => {
+  it("works", () => {
+    greet("x");
+  });
+});

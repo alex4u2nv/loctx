@@ -1,0 +1,13 @@
+export function add(a: number, b: number): number {
+  return a + b;
+}
+
+export function classify(n: number): string {
+  if (n < 0) {
+    return "negative";
+  } else if (n === 0) {
+    return "zero";
+  }
+  debugger;
+  return eval("'positive'");
+}
