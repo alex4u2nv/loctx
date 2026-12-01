@@ -13,16 +13,27 @@ import {
   type Project,
   purgeProjectVectors,
   type Runtime,
+  readActiveDaemon,
 } from "@loctx/core";
 import type { Command } from "commander";
 import { maybeNudgeAgentSetup } from "../lib/agent-setup.js";
-import { confirm, EXIT, fail, noProjectMarkerError, resolveCommandPath } from "../lib/context.js";
 import {
+  confirm,
+  EXIT,
+  fail,
+  getCtx,
+  loadConfigOrFail,
+  noProjectMarkerError,
+  resolveCommandPath,
+} from "../lib/context.js";
+import {
+  DEFAULT_LIFECYCLE_WAIT_MS,
   makeProgressLogger,
   resolveScopedTargets,
   withDaemonClient,
   withDaemonOrLocal,
 } from "../lib/daemon-io.js";
+import { runMissingBulk } from "./lifecycle.js";
 
 /**
  * `loctx add` is the friendly entry point: run it from anywhere inside
@@ -286,40 +297,75 @@ export function registerProjectMaintenance(program: Command): void {
         "Source files untouched. Hits the running daemon when one is up; otherwise builds a one-shot runtime.",
     )
     .option("--force", "Skip confirmation.", false)
-    .action(async (path: string | undefined, opts: { force: boolean }) => {
-      const project = resolveCommandPath(path);
-      if (project === null) {
-        noProjectMarkerError("purge", path);
-      }
-      if (!opts.force) {
-        fail(
-          `[loctx purge] refusing without --force.\n  This deletes every chunk + vector row for ${project.name} at\n  ${project.root}. Source files are untouched.`,
-        );
-      }
-      await withDaemonOrLocal({
-        localRuntime: "state",
-        viaDaemon: async (client) => {
-          const r = await client.post<{ project: { name: string; root: string } }>(
-            "/api/reset/project",
-            { path: project.root },
+    .option(
+      "--missing",
+      "Purge every project whose folder is missing (pinned ones skipped; needs --force and a running daemon).",
+    )
+    .option("--no-wait", "With --missing: return once the daemon accepts the request.")
+    .option(
+      "--timeout <seconds>",
+      "With --missing: stop waiting after this many seconds; the daemon keeps going.",
+    )
+    .action(
+      async (
+        path: string | undefined,
+        opts: { force: boolean; missing?: boolean; wait: boolean; timeout?: string },
+      ) => {
+        if (opts.missing === true) {
+          if (path !== undefined) fail("[loctx purge] pass a PATH or --missing, not both.");
+          if (!opts.force) {
+            fail(
+              "[loctx purge] refusing without --force.\n  This deletes the index, archive and record of every project whose folder is missing. It cannot be undone.",
+            );
+          }
+          const config = loadConfigOrFail(getCtx());
+          if (readActiveDaemon(config.paths.dataDir) === null) {
+            fail("[loctx purge] purge --missing needs a running daemon (`loctx start`).");
+          }
+          const seconds = opts.timeout !== undefined ? Number(opts.timeout) : Number.NaN;
+          const timeoutMs =
+            Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : DEFAULT_LIFECYCLE_WAIT_MS;
+          await withDaemonClient((client) =>
+            runMissingBulk(client, "purge", { wait: opts.wait, timeoutMs }),
           );
-          console.error(`[loctx purge] cleared ${r.project.name} (${r.project.root}) via daemon.`);
-        },
-        // No-daemon fallback: drop the project's vectors + state in-process.
-        // State-only runtime + registry-driven vector delete — no embedding
-        // model load (#448). Deleting via the collection registry also
-        // reaches rows written under a previous embedding model, which the
-        // old identity-derived path missed.
-        viaLocal: async (runtime) => {
-          await purgeProjectVectors(
-            runtime.config.paths.vectorDir,
-            runtime.state.listCollections(),
-            project.id,
+          return;
+        }
+        const project = resolveCommandPath(path);
+        if (project === null) {
+          noProjectMarkerError("purge", path);
+        }
+        if (!opts.force) {
+          fail(
+            `[loctx purge] refusing without --force.\n  This deletes every chunk + vector row for ${project.name} at\n  ${project.root}. Source files are untouched.`,
           );
-          runtime.state.deleteProject(project.id);
-          deleteArchiveFiles(runtime.config.paths, project.id); // #594 R17
-          console.error(`[loctx purge] cleared ${project.name} (${project.root}).`);
-        },
-      });
-    });
+        }
+        await withDaemonOrLocal({
+          localRuntime: "state",
+          viaDaemon: async (client) => {
+            const r = await client.post<{ project: { name: string; root: string } }>(
+              "/api/reset/project",
+              { path: project.root },
+            );
+            console.error(
+              `[loctx purge] cleared ${r.project.name} (${r.project.root}) via daemon.`,
+            );
+          },
+          // No-daemon fallback: drop the project's vectors + state in-process.
+          // State-only runtime + registry-driven vector delete — no embedding
+          // model load (#448). Deleting via the collection registry also
+          // reaches rows written under a previous embedding model, which the
+          // old identity-derived path missed.
+          viaLocal: async (runtime) => {
+            await purgeProjectVectors(
+              runtime.config.paths.vectorDir,
+              runtime.state.listCollections(),
+              project.id,
+            );
+            runtime.state.deleteProject(project.id);
+            deleteArchiveFiles(runtime.config.paths, project.id); // #594 R17
+            console.error(`[loctx purge] cleared ${project.name} (${project.root}).`);
+          },
+        });
+      },
+    );
 }

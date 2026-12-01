@@ -178,6 +178,8 @@ export async function start(bootConfig: Config, options: StartOptions): Promise<
     backfillAnalyzers: runtime.backfillAnalyzers,
     // #616: discovery's cached walk; an orphan gets no catch-up.
     isDiscovered: (id) => runtime.discovery.discoverProjects().some((p) => p.id === id),
+    // #616: reclaim the freed space about a minute after the last one.
+    onDataFreed: (what) => runtime.reclaim.request(what),
   });
   // Crash recovery runs before any watcher starts.
   await lifecycle.recover();
@@ -277,6 +279,7 @@ export async function start(bootConfig: Config, options: StartOptions): Promise<
     }
     try {
       maintenanceStop();
+      runtime.reclaim.stop(); // #616: a pending reclaim pass never starts now
     } catch (err) {
       console.error(`[loctx start] maintenance stop threw: ${errorMessage(err)}`);
     }
@@ -569,9 +572,10 @@ function startMaintenance(runtime: Runtime, config: Config): () => void {
 
   const run = async (): Promise<void> => {
     if (sched.isStopped()) return;
-    if (runtime.reconciler.status().running) {
+    // A reclaim pass after an archive or purge (#616) may be running.
+    if (runtime.reconciler.status().running || runtime.maintenanceStatus().running) {
       console.error(
-        `[loctx compact] reconcile in flight; deferring compaction ~${Math.round(BUSY_RETRY_MS / 60_000)}m`,
+        `[loctx compact] reconcile or compaction in flight; deferring compaction ~${Math.round(BUSY_RETRY_MS / 60_000)}m`,
       );
       schedule(BUSY_RETRY_MS);
       return;

@@ -85,6 +85,8 @@ export interface StatusPayload {
     readonly startedAt: string | null;
     readonly lastRunAt: string | null;
     readonly lastFreedBytes: number | null;
+    /** #616: when the reclaim pass after an archive or purge runs; null when none is pending. */
+    readonly reclaimDueAt?: string | null;
   };
   readonly projects: ReadonlyArray<{
     readonly id: string;

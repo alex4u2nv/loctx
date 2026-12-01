@@ -19,6 +19,7 @@ import {
   idleMsOf,
   type LifecyclePlan,
   makeProject,
+  missingOutlookOf,
   type Project,
   type ProjectRecord,
   planLifecycle,
@@ -37,6 +38,7 @@ import {
 import {
   DaemonGoneError,
   DEFAULT_LIFECYCLE_WAIT_MS,
+  fetchLifecycleRow,
   type LifecycleFailureView,
   type LifecycleResultView,
   type LifecycleRowView,
@@ -241,6 +243,105 @@ async function runLong(
   process.exitCode = printResult(verb, project.name, project.root, result);
 }
 
+// ---- #616: every project whose folder is missing ----------------------
+
+interface BulkItem {
+  readonly root: string;
+  readonly id: string | null;
+  readonly name: string | null;
+  readonly accepted: boolean;
+  readonly error: string | null;
+  readonly detail: string | null;
+  readonly bytes: number;
+}
+
+/**
+ * `loctx archive --missing` / `loctx purge --missing --force`: one bulk
+ * request for every project whose folder is missing, then (unless
+ * `--no-wait`) wait for each accepted project and print one summary line
+ * with the count and bytes. Pinned projects are skipped and named.
+ */
+export async function runMissingBulk(
+  client: DaemonClient,
+  verb: "archive" | "purge",
+  opts: WaitOptions,
+): Promise<void> {
+  const tag = `[loctx ${verb}]`;
+  let res: { readonly acceptedAt: string; readonly results: ReadonlyArray<BulkItem> };
+  try {
+    res = await client.post("/api/projects/bulk", { verb, missing: true });
+  } catch (err) {
+    failFromDaemon(verb, "--missing", err);
+  }
+  const label = (r: BulkItem): string => r.name ?? r.root;
+  if (res.results.length === 0) {
+    console.error(`${tag} no project folder is missing; nothing to ${verb}.`);
+    return;
+  }
+  const refused = res.results.filter((r) => !r.accepted);
+  const pinned = refused.filter((r) => r.error === "pinned");
+  for (const r of refused.filter((x) => x.error !== "pinned")) {
+    console.error(`${tag} ${label(r)}: not ${verb}d: ${r.detail ?? r.error}`);
+  }
+  const accepted = res.results.filter((r) => r.accepted && r.id !== null);
+  const total = accepted.reduce((sum, r) => sum + r.bytes, 0);
+  const skipped = pinned.length > 0 ? `; skipped pinned: ${pinned.map(label).join(", ")}` : "";
+  if (!opts.wait || accepted.length === 0) {
+    console.error(
+      `${tag} ${accepted.length} project(s) whose folder is missing accepted (${formatBytes(total)})${skipped}.` +
+        (accepted.length > 0
+          ? " The daemon runs them in the background; follow with `loctx lifecycle`."
+          : ""),
+    );
+    if (refused.length > pinned.length) process.exitCode = EXIT.error;
+    return;
+  }
+  const started = Date.now();
+  const deadline = started + opts.timeoutMs;
+  let done = 0;
+  let archiveBytes = 0;
+  const failed: string[] = [];
+  for (const r of accepted) {
+    const id = r.id as string;
+    const left = deadline - Date.now();
+    if (left <= 0) break;
+    try {
+      if (verb === "archive") {
+        const out = await waitForLifecycle(client, id, { since: res.acceptedAt, timeoutMs: left });
+        if (out !== null && !out.ok) failed.push(`${label(r)}: ${out.error}`);
+        else {
+          done += 1;
+          archiveBytes += out?.ok === true ? (out.archiveBytes ?? 0) : 0;
+        }
+      } else {
+        // A purged project is gone from /api/projects.
+        for (;;) {
+          if ((await fetchLifecycleRow(client, id)) === null) break;
+          if (Date.now() >= deadline) throw new LifecycleWaitTimeout(opts.timeoutMs);
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+        done += 1;
+      }
+    } catch (err) {
+      if (err instanceof LifecycleWaitTimeout) break;
+      throw err;
+    }
+  }
+  for (const f of failed) console.error(`${tag} failed: ${f}`);
+  const secs = ((Date.now() - started) / 1000).toFixed(1);
+  const result =
+    verb === "archive"
+      ? `archived ${done} of ${accepted.length} project(s) whose folder is missing: ${formatBytes(total)} of index into ${formatBytes(archiveBytes)} of archives`
+      : `purged ${done} of ${accepted.length} project(s) whose folder is missing: ${formatBytes(total)} freed`;
+  console.error(`${tag} ${result} (${secs}s)${skipped}.`);
+  if (done < accepted.length && failed.length === 0) {
+    console.error(
+      `${tag} stopped waiting after ${Math.round(opts.timeoutMs / 1000)}s; the daemon finishes the rest. Check with \`loctx lifecycle\`.`,
+    );
+  }
+  if (failed.length > 0 || refused.length > pinned.length) process.exitCode = EXIT.error;
+}
+
 // ---- no-daemon paths ---------------------------------------------------
 
 /** Why a state-only sleep / wake cannot run, with its exit code; null when it can. */
@@ -300,6 +401,10 @@ interface PolicyLine {
   readonly footprintBytes: number;
   readonly budgetBytes: number | null;
   readonly overBudget: boolean;
+  /** #616; absent from an older daemon. */
+  readonly missingFolder?: string;
+  readonly missingGraceMinutes?: number;
+  readonly missingPurgeAfterDays?: number;
 }
 
 interface ProjectLine {
@@ -316,6 +421,30 @@ interface ProjectLine {
   readonly idleDays: number;
   readonly archiveBytes: number | null;
   readonly suggestion: { readonly verb: string; readonly reason: string } | null;
+  /** #616: what the missing-folder policy will do and when (`at` null: suggested only). */
+  readonly outlook: {
+    readonly verb: string;
+    readonly reason: string;
+    readonly at: string | null;
+  } | null;
+}
+
+/** `archive in 43 min (folder-missing)`, `purge on 2026-12-31 (missing-retention)`. */
+export function outlookText(
+  o: { readonly verb: string; readonly reason: string; readonly at: string | null },
+  now: Date,
+): string {
+  if (o.at === null) return `${o.verb} (${o.reason})`;
+  const ms = Date.parse(o.at) - now.getTime();
+  const when =
+    !Number.isFinite(ms) || ms <= 0
+      ? "due"
+      : ms < 60 * 60_000
+        ? `in ${Math.max(1, Math.ceil(ms / 60_000))} min`
+        : ms < 48 * 60 * 60_000
+          ? `in ${Math.round(ms / (60 * 60_000))} h`
+          : `on ${o.at.slice(0, 10)}`;
+  return `${o.verb} ${when} (${o.reason})`;
 }
 
 interface LifecycleReport {
@@ -329,6 +458,7 @@ function idleDays(lastActivityAt: string | null, changedAt: string | null, now: 
 }
 
 function printReport(report: LifecycleReport): void {
+  const now = new Date();
   const header = ["project", "state", "pin", "idle", "archive", "suggestion"];
   const marks = (p: ProjectLine): string => {
     const m = [p.optedIn ? null : "inactive", p.missing ? "folder missing" : null].filter(
@@ -342,7 +472,11 @@ function printReport(report: LifecycleReport): void {
     p.pinned ? "pinned" : "",
     `${p.idleDays} d`,
     p.archiveBytes !== null ? formatBytes(p.archiveBytes) : "",
-    p.suggestion !== null ? `${p.suggestion.verb} (${p.suggestion.reason})` : "",
+    p.outlook !== null
+      ? outlookText(p.outlook, now)
+      : p.suggestion !== null
+        ? `${p.suggestion.verb} (${p.suggestion.reason})`
+        : "",
   ]);
   const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? "").length)));
   const line = (cells: ReadonlyArray<string>): string =>
@@ -361,6 +495,13 @@ function printReport(report: LifecycleReport): void {
   console.log(
     `\npolicy: ${p.mode} · sleep after ${days(p.sleepAfterDays)} · archive after ${days(p.archiveAfterDays)} · ${budget} · footprint ${formatBytes(p.footprintBytes)}`,
   );
+  if (p.missingFolder !== undefined) {
+    const keep =
+      p.missingFolder === "archive" ? `, purge after ${days(p.missingPurgeAfterDays ?? 0)}` : "";
+    console.log(
+      `missing folders: ${p.missingFolder}${p.missingFolder === "archive" || p.missingFolder === "purge" ? ` after ${p.missingGraceMinutes ?? 0} min` : ""}${keep}${p.mode === "off" ? " (off: lifecycle mode is off)" : ""}`,
+    );
+  }
   console.log("Change it with `loctx config` or on the admin UI's Config page (Lifecycle).");
 }
 
@@ -375,14 +516,21 @@ interface DaemonProjectsRow {
 }
 
 async function reportViaDaemon(client: DaemonClient): Promise<LifecycleReport> {
-  const [lc, projects] = await Promise.all([
+  const [lc, projects, cleanup] = await Promise.all([
     client.get<{ policy: PolicyLine; plan: unknown }>("/api/lifecycle"),
     client.get<{
       active: ReadonlyArray<DaemonProjectsRow>;
       inactive: ReadonlyArray<DaemonProjectsRow>;
       orphaned?: ReadonlyArray<DaemonProjectsRow>;
     }>("/api/projects"),
+    // #616: an older daemon has no cleanup route; no outlook then.
+    client
+      .get<{ missing: ReadonlyArray<{ id: string; outlook: ProjectLine["outlook"] }> }>(
+        "/api/lifecycle/cleanup",
+      )
+      .catch(() => ({ missing: [] })),
   ]);
+  const outlooks = new Map(cleanup.missing.map((m) => [m.id, m.outlook]));
   const now = new Date();
   const line = (r: DaemonProjectsRow, optedIn: boolean): ProjectLine[] => {
     const l = r.lifecycle;
@@ -402,6 +550,7 @@ async function reportViaDaemon(client: DaemonClient): Promise<LifecycleReport> {
         archiveBytes: l.archive?.bytes ?? null,
         suggestion:
           l.suggestion !== null ? { verb: l.suggestion.verb, reason: l.suggestion.reason } : null,
+        outlook: outlooks.get(r.id) ?? null,
       },
     ];
   };
@@ -457,6 +606,7 @@ function reportLocally(runtime: StateRuntime): LifecycleReport {
         idleDays: idleDays(rec.lastActivityAt, rec.lifecycleChangedAt, now),
         archiveBytes: rec.archiveBytes,
         suggestion: a !== undefined ? { verb: a.verb, reason: a.reason } : null,
+        outlook: missingOutlookOf(c, policy, now),
       },
     ];
   });
@@ -466,6 +616,9 @@ function reportLocally(runtime: StateRuntime): LifecycleReport {
       sleepAfterDays: policy.sleepAfterDays,
       archiveAfterDays: policy.archiveAfterDays,
       diskBudgetMb: policy.diskBudgetMb,
+      missingFolder: policy.missingFolder,
+      missingGraceMinutes: policy.missingGraceMinutes,
+      missingPurgeAfterDays: policy.missingPurgeAfterDays,
       footprintBytes: plan.footprintBytes,
       budgetBytes: plan.budgetBytes,
       overBudget: plan.overBudget,
@@ -532,22 +685,37 @@ export function registerProjectLifecycle(program: Command): void {
     });
 
   for (const verb of ["archive", "restore"] as const) {
-    program
+    const cmd = program
       .command(`${verb} [path]`)
       .description(
         verb === "archive"
           ? "Archive the project at PATH (or containing cwd): compress its index to one file and free the rest. " +
-              "Reversible with `loctx restore` (no re-embedding). Requires a running daemon; waits unless --no-wait."
+              "Reversible with `loctx restore` (no re-embedding). With --missing, every project whose folder is missing. " +
+              "Requires a running daemon; waits unless --no-wait."
           : "Restore an archived project at PATH (or containing cwd) without re-embedding unchanged files. " +
               "Requires a running daemon; waits unless --no-wait.",
       )
       .option("--no-wait", "Return once the daemon accepts the request.")
-      .option("--timeout <seconds>", TIMEOUT_HELP, parseTimeoutSeconds)
-      .action(async (path: string | undefined, opts: CliWaitOptions) => {
+      .option("--timeout <seconds>", TIMEOUT_HELP, parseTimeoutSeconds);
+    if (verb === "archive") {
+      cmd.option(
+        "--missing",
+        "Archive every project whose folder is missing (pinned ones skipped).",
+      );
+    }
+    cmd.action(
+      async (path: string | undefined, opts: CliWaitOptions & { readonly missing?: boolean }) => {
+        if (opts.missing === true) {
+          if (path !== undefined) fail(`[loctx ${verb}] pass a PATH or --missing, not both.`);
+          requireDaemon(verb);
+          await withDaemonClient((client) => runMissingBulk(client, "archive", waitOptions(opts)));
+          return;
+        }
         const project = projectOrFail(verb, path);
         requireDaemon(verb);
         await withDaemonClient((client) => runLong(client, verb, project, waitOptions(opts)));
-      });
+      },
+    );
   }
 
   for (const verb of ["pin", "unpin"] as const) {

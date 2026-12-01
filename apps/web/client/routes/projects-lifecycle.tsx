@@ -1,6 +1,6 @@
 /**
  * Lifecycle pieces of the /projects page (#596): row overflow items,
- * the suggestions and over-budget banners, the policy line and the
+ * the policy line and the
  * archived "indexed" cell.
  *
  * Route-local, not in `components/`: /projects is the only caller (the
@@ -13,15 +13,12 @@ import type {
   InactiveRow,
   LifecycleSummary,
   OrphanRow,
-  PlanReasonView,
   ProjectLifecycleView,
   ProjectsRow,
 } from "@shared/contracts";
 import { Link } from "react-router-dom";
-import { Banner } from "../components/banner";
 import { confirm } from "../components/confirm";
 import { Icon } from "../components/icon";
-import { IconButton } from "../components/icon-button";
 import type { OverflowItem } from "../components/overflow-menu";
 import { formatBytes } from "../lib/format";
 
@@ -169,73 +166,5 @@ export function LifecyclePolicyLine({ summary }: { summary: LifecycleSummary | u
       <span className="sep">·</span>
       budget {summary.diskBudgetMb > 0 ? `${summary.diskBudgetMb} MB` : "off"}
     </p>
-  );
-}
-
-/** Tooltip of a suggestion button for the reasons that are not plain idleness. */
-const SUGGESTION_TITLE: Partial<Record<PlanReasonView, (idleDays: number) => string>> = {
-  "changed-on-disk": () => "changed on disk since it fell asleep",
-  "folder-missing": (d) => `folder missing; idle ${d} d. Archive keeps the index in one file.`,
-};
-
-const VERB_HANDLER = {
-  sleep: "sleep",
-  wake: "wake",
-  archive: "archive",
-} as const;
-
-/**
- * R9: in `suggest` mode, one apply button per current suggestion; and
- * the over-budget warning whenever the plan cannot get under budget.
- * Single caller; stays local.
- */
-export function LifecycleSuggestions({
-  summary,
-  rows,
-  handlers,
-}: {
-  summary: LifecycleSummary | undefined;
-  rows: ReadonlyArray<AnyLifecycleRow>;
-  handlers: LifecycleHandlers;
-}) {
-  if (summary === undefined) return null;
-  const suggested =
-    summary.mode === "suggest"
-      ? rows.flatMap((row) => {
-          const s = row.lifecycle?.suggestion ?? null;
-          return s === null ? [] : [{ row, s }];
-        })
-      : [];
-  const budget =
-    summary.budgetBytes !== null
-      ? `${formatBytes(summary.footprintBytes)} of ${formatBytes(summary.budgetBytes)}`
-      : formatBytes(summary.footprintBytes);
-  return (
-    <>
-      {suggested.length > 0 ? (
-        <Banner tone="info">
-          Suggested by the lifecycle policy:{" "}
-          {suggested.map(({ row, s }) => (
-            <span key={row.id} style={{ marginRight: "var(--space-2)" }}>
-              <IconButton
-                className="btn-small"
-                icon={s.verb === "wake" ? "play" : s.verb}
-                label={`${s.verb} ${row.name}`}
-                title={
-                  SUGGESTION_TITLE[s.reason]?.(s.idleDays) ?? `idle ${s.idleDays} d (${s.reason})`
-                }
-                onClick={() => void handlers[VERB_HANDLER[s.verb]](targetOf(row))}
-              />
-            </span>
-          ))}
-          <Link to="/config#cfg-lifecycle">settings</Link>
-        </Banner>
-      ) : null}
-      {summary.overBudget ? (
-        <Banner tone="warn">
-          Index is over its disk budget ({budget}) and nothing else can be archived automatically.
-        </Banner>
-      ) : null}
-    </>
   );
 }

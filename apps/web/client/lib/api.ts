@@ -7,6 +7,7 @@ import type {
   AgentRefreshResponse,
   AgentSetupApplyResponse,
   AgentSetupPayload,
+  CleanupPayload,
   CodeHealthPayload,
   ConfigPayload,
   ConfigWriteError,
@@ -19,6 +20,8 @@ import type {
   FindUsagesPayload,
   FindUsagesRequest,
   LifecycleAccepted,
+  LifecycleBulkRequest,
+  LifecycleBulkResponse,
   LifecyclePayload,
   LifecyclePlanView,
   LifecycleResultView,
@@ -224,6 +227,10 @@ export const api = {
       pinned,
     }),
   lifecycle: () => getJson<LifecyclePayload>("/api/lifecycle"),
+  // #616: the cleanup panel (dashboard and /projects) and its bulk actions.
+  lifecycleCleanup: () => getJson<CleanupPayload>("/api/lifecycle/cleanup"),
+  bulkLifecycle: (body: LifecycleBulkRequest) =>
+    postJson<LifecycleBulkResponse>("/api/projects/bulk", body),
   lifecyclePlan: () => postJson<{ plan: LifecyclePlanView }>("/api/lifecycle/plan", {}),
 };
 

@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { makeProject, WorkspaceDiscovery } from "../../src/discovery.js";
 import { fileIdFor } from "../../src/discovery-ids.js";
+import { isDirectory } from "../../src/discovery-inventory.js";
 import { BYTES_PER_MB, DAY_MS, type LifecyclePolicy } from "../../src/lifecycle/plan.js";
 import {
   buildPlanInput,
@@ -122,23 +123,37 @@ function fakeLifecycle(): FakeLifecycle {
     port: undefined as never,
   };
   const call =
-    (verb: "sleep" | "wake" | "archive", to: "sleeping" | "awake" | "archived") =>
+    (verb: "sleep" | "wake" | "archive" | "restore" | "purge") =>
     async (
       id: ProjectId,
-      opts: { readonly reason: TransitionReason },
+      opts: { readonly reason: TransitionReason; readonly note?: string },
     ): Promise<LifecycleResult> => {
-      f.calls.push(`${verb}:${state.getProjectRecord(id)?.name}:${opts.reason}`);
+      const rec = state.getProjectRecord(id);
+      f.calls.push(
+        `${verb}:${rec?.name}:${opts.reason}${opts.note !== undefined ? `:${opts.note}` : ""}`,
+      );
       f.onCall(verb, id);
-      if (f.fail.has(`${verb}:${state.getProjectRecord(id)?.name}`)) {
+      if (f.fail.has(`${verb}:${rec?.name}`)) {
         throw new Error(`${verb} exploded`);
       }
-      state.setProjectLifecycle(id, to, NOW);
+      // Like the real service: the transition's state change, and for an
+      // archive the #616 reason (folder-missing when the root is gone).
+      if (verb === "sleep") state.setProjectLifecycle(id, "sleeping", NOW);
+      else if (verb === "wake") state.setProjectLifecycle(id, "awake", NOW);
+      else if (verb === "restore") state.discardArchiveState(id, NOW);
+      else if (verb === "purge") state.deleteProject(id);
+      else {
+        const why = rec !== null && isDirectory(rec.root) ? opts.reason : "folder-missing";
+        state.commitArchive(id, NOW, 1, why);
+      }
       return {} as LifecycleResult;
     };
   (f as { port: SchedulerDeps["lifecycle"] }).port = {
-    sleep: call("sleep", "sleeping"),
-    wake: call("wake", "awake"),
-    archive: call("archive", "archived"),
+    sleep: call("sleep"),
+    wake: call("wake"),
+    archive: call("archive"),
+    restore: call("restore"),
+    purge: call("purge") as unknown as SchedulerDeps["lifecycle"]["purge"],
     inflight: () => f.inflight,
   };
   return f;
@@ -155,6 +170,8 @@ interface Harness {
   allow: boolean;
   readonly mtimes: Map<string, number>;
   footprint: number;
+  /** The scheduler's clock; tests walk it forward (#616). */
+  now: Date;
 }
 
 function harness(policy: Partial<LifecyclePolicy> = {}): Harness {
@@ -164,12 +181,22 @@ function harness(policy: Partial<LifecyclePolicy> = {}): Harness {
     lifecycle,
     logs: [],
     gateCalls: [],
-    policy: { mode: "auto", sleepAfterDays: 7, archiveAfterDays: 30, diskBudgetMb: 0, ...policy },
+    policy: {
+      mode: "auto",
+      sleepAfterDays: 7,
+      archiveAfterDays: 30,
+      diskBudgetMb: 0,
+      missingFolder: "archive",
+      missingGraceMinutes: 60,
+      missingPurgeAfterDays: 30,
+      ...policy,
+    },
     running: false,
     currentProjectId: null,
     allow: true,
     mtimes: new Map(),
     footprint: 0,
+    now: NOW,
   };
   (h as { scheduler: LifecycleScheduler }).scheduler = new LifecycleScheduler({
     lifecycle: lifecycle.port,
@@ -190,7 +217,7 @@ function harness(policy: Partial<LifecyclePolicy> = {}): Harness {
         return h.allow;
       },
     },
-    clock: () => NOW,
+    clock: () => h.now,
     mtimeMs: (p) => h.mtimes.get(p) ?? null,
     footprintBytes: () => h.footprint,
     indexBytes: () => 100 * BYTES_PER_MB,
@@ -464,35 +491,136 @@ describe("LifecycleScheduler: missing folders (#616)", () => {
     return p;
   }
 
-  it("suggest: archive (folder-missing) at once, opted in or not; never sleep; pinned left alone", async () => {
-    seedGone("fresh", { idleDays: 0 });
-    seedGone("inactive", { active: false, idleDays: 0 });
-    seedGone("pinned", { idleDays: 90, pinned: true });
-    seedGone("asleep", { lifecycle: "sleeping", idleDays: 1 });
-    seedGone("empty", { files: 0, idleDays: 90 });
+  const MIN = 60_000;
+  const at = (h: Harness, ms: number): void => {
+    h.now = new Date(NOW.getTime() + ms);
+  };
+
+  it("detect → grace → archive → retention → purge, in suggest mode, with a persisted stamp", async () => {
+    const p = seedGone("gone", { idleDays: 0 });
+    seedGone("pinned", { pinned: true });
+    seedGone("asleep", { lifecycle: "sleeping" });
+    seed("idle", { idleDays: 10 }); // an idle rule: listed in suggest, never executed
     const h = harness({ mode: "suggest" });
-    const report = await h.scheduler.tick();
-    expect(report.plan.actions.map((a) => `${a.verb}:${a.projectName}:${a.reason}`).sort()).toEqual(
-      [
-        "archive:asleep:folder-missing",
-        "archive:fresh:folder-missing",
-        "archive:inactive:folder-missing",
-      ],
-    );
+
+    // Boot tick: stamps missing_since, nothing due yet.
+    await h.scheduler.tick();
+    expect(state.getProjectRecord(p.id)?.missingSince).toBe(NOW.toISOString());
     expect(h.lifecycle.calls).toEqual([]);
+
+    // A "restarted" scheduler 59 minutes later keeps the stamp: not yet.
+    at(h, 59 * MIN);
+    await h.scheduler.tick();
+    expect(h.lifecycle.calls).toEqual([]);
+    expect(state.getProjectRecord(p.id)?.missingSince).toBe(NOW.toISOString());
+
+    // At the grace: both unpinned missing projects archive (sleeping too),
+    // with the missing time in the log note; the pinned one and the idle
+    // sleep suggestion are left alone in suggest mode.
+    at(h, 60 * MIN);
+    const report = await h.scheduler.tick();
+    expect(h.lifecycle.calls.sort()).toEqual([
+      "archive:asleep:folder-missing:folder missing 1h 0m",
+      "archive:gone:folder-missing:folder missing 1h 0m",
+    ]);
+    expect(report.plan.actions.find((a) => a.projectName === "idle")?.automatic).toBe(false);
+    expect(state.getProjectRecord(p.id)).toMatchObject({
+      lifecycle: "archived",
+      archiveReason: "folder-missing",
+    });
+
+    // Kept until missing_purge_after_days, then purged (record gone).
+    h.lifecycle.calls.length = 0;
+    at(h, 30 * 24 * 60 * MIN - MIN);
+    await h.scheduler.tick();
+    expect(h.lifecycle.calls).toEqual([]);
+    at(h, 30 * 24 * 60 * MIN);
+    await h.scheduler.tick();
+    expect(h.lifecycle.calls.sort()).toEqual([
+      "purge:asleep:folder-missing:folder missing 30d 0h",
+      "purge:gone:folder-missing:folder missing 30d 0h",
+    ]);
+    expect(state.getProjectRecord(p.id)).toBeNull();
+    expect(
+      state
+        .listProjects()
+        .map((r) => r.name)
+        .sort(),
+    ).toEqual(["idle", "pinned"]);
   });
 
-  it("auto: waits sleep_after_days, then archives with reason schedule; never sleeps first", async () => {
-    seedGone("young", { idleDays: 6 });
-    seedGone("due", { idleDays: 7 });
-    const h = harness();
+  it("more folder-missing archives than MAX_ARCHIVES_PER_TICK all run in one tick", async () => {
+    for (const n of ["a", "b", "c", "d"]) seedGone(n);
+    const h = harness({ missingGraceMinutes: 0 });
     await h.scheduler.tick();
-    expect(h.lifecycle.calls).toEqual(["archive:due:schedule"]);
+    expect(h.lifecycle.calls.map((c) => c.split(":")[0])).toEqual([
+      "archive",
+      "archive",
+      "archive",
+      "archive",
+    ]);
+    expect(MAX_ARCHIVES_PER_TICK).toBeLessThan(4);
+  });
+
+  it("purge policy: the project is purged at the grace; mode off does nothing at all", async () => {
+    seedGone("gone");
+    const off = harness({ mode: "off", missingFolder: "purge", missingGraceMinutes: 0 });
+    await off.scheduler.tick();
+    expect(off.lifecycle.calls).toEqual([]);
+    const h = harness({ missingFolder: "purge", missingGraceMinutes: 0 });
+    await h.scheduler.tick();
+    expect(h.lifecycle.calls).toEqual(["purge:gone:folder-missing:folder missing 0m"]);
+  });
+
+  it("suggest and ignore policies never act on their own", async () => {
+    seedGone("gone");
+    for (const missingFolder of ["suggest", "ignore"] as const) {
+      const h = harness({ missingFolder, missingGraceMinutes: 0 });
+      const report = await h.scheduler.tick();
+      expect(h.lifecycle.calls).toEqual([]);
+      expect(report.plan.actions.map((a) => `${a.verb}:${a.automatic}`)).toEqual(
+        missingFolder === "suggest" ? ["archive:false"] : [],
+      );
+    }
+  });
+
+  it("detect → archive → folder back → restore; the stamp clears", async () => {
+    const p = seedGone("drift");
+    const h = harness({ mode: "suggest", missingGraceMinutes: 0 });
+    await h.scheduler.tick();
+    expect(h.lifecycle.calls).toEqual(["archive:drift:folder-missing:folder missing 0m"]);
+    // The folder comes back (a temp dir in this test).
+    mkdirSync(join(p.root, ".git"), { recursive: true });
+    at(h, 5 * MIN);
+    await h.scheduler.tick();
+    expect(h.lifecycle.calls).toEqual([
+      "archive:drift:folder-missing:folder missing 0m",
+      "restore:drift:folder-returned",
+    ]);
+    expect(state.getProjectRecord(p.id)).toMatchObject({
+      lifecycle: "awake",
+      missingSince: null,
+      archiveReason: null,
+    });
+  });
+
+  it("an idle-archived project is not restored when its folder goes away and comes back", async () => {
+    const p = seed("idler", { idleDays: 40 });
+    state.commitArchive(p.id, NOW, 1, "schedule");
+    rmSync(p.root, { recursive: true, force: true });
+    const h = harness({ mode: "suggest" });
+    await h.scheduler.tick();
+    mkdirSync(join(p.root, ".git"), { recursive: true });
+    at(h, 5 * MIN);
+    const report = await h.scheduler.tick();
+    expect(report.plan.actions).toEqual([]);
+    expect(h.lifecycle.calls).toEqual([]);
+    expect(state.getProjectRecord(p.id)?.lifecycle).toBe("archived");
   });
 
   it("auto: the re-check drops the archive when the folder came back meanwhile", async () => {
     const p = seedGone("back", { idleDays: 10 });
-    const h = harness();
+    const h = harness({ missingGraceMinutes: 0 });
     // The battery gate runs between planning and the first archive: the
     // folder reappears right there (a volume mounted mid-tick).
     const scheduler = new LifecycleScheduler({

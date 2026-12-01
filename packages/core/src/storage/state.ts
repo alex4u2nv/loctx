@@ -64,7 +64,7 @@ import type {
   SymbolRefHit,
 } from "./state-types.js";
 
-export const SCHEMA_VERSION = 15;
+export const SCHEMA_VERSION = 16;
 
 /** Snapshots kept per project by recordProjectHealth (#health). */
 export const HEALTH_HISTORY_KEEP = 100;
@@ -214,6 +214,16 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
     section: "schema_v15",
     isApplied: (p) => p.columnExists("chunk_text", "symbols"),
     checkDiskHeadroom: true,
+  },
+  // Missing project folders (#616): two plain ALTERs, like v14. ADD
+  // COLUMN only edits the schema record, so no disk headroom check.
+  {
+    version: 16,
+    section: "schema_v16",
+    addsColumns: [
+      { table: "projects", column: "missing_since" },
+      { table: "projects", column: "archive_reason" },
+    ],
   },
 ];
 
@@ -542,11 +552,25 @@ export class StateStore {
     return this.write("set_project_lifecycle_op", [op, id]).changes > 0;
   }
 
-  /** Archive commit point (A6): archived, with the archive's size; the op stays set. */
-  commitArchive(id: ProjectId, at: Date, archiveBytes: number): void {
+  /**
+   * Archive commit point (A6): archived, with the archive's size and why
+   * (#616 `archive_reason`); the op stays set.
+   */
+  commitArchive(id: ProjectId, at: Date, archiveBytes: number, reason: string | null = null): void {
     this.archive.durably(() =>
-      this.write("commit_project_archive", [at.toISOString(), archiveBytes, id]),
+      this.write("commit_project_archive", [at.toISOString(), archiveBytes, reason, id]),
     );
+  }
+
+  /**
+   * #616: record whether the project's root is missing. `missingAt` stamps
+   * the first sighting (later calls keep it); null clears it. Returns
+   * whether the row changed.
+   */
+  setProjectMissing(id: ProjectId, missingAt: Date | null): boolean {
+    return missingAt === null
+      ? this.write("clear_project_missing_since", [id]).changes > 0
+      : this.write("set_project_missing_since", [missingAt.toISOString(), id]).changes > 0;
   }
 
   /** Restore fallback (R8): awake, op cleared, re-index from disk pending. */

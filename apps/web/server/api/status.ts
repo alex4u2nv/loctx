@@ -65,6 +65,7 @@ export function mountStatus(
       startedAt: null as string | null,
       lastRunAt: null as string | null,
       lastFreedBytes: null as number | null,
+      reclaimDueAt: null as string | null,
     };
     let value: ValueMetrics = ZERO_VALUE;
     let lifecycleStatus: StatusPayload["lifecycle"] = null;

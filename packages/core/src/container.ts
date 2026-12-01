@@ -77,6 +77,7 @@ import { type FilteringRules, loadFilteringRules, ProjectFilter } from "./filter
 import { combinedGitignore } from "./gitignore.js";
 import { ProjectIndexer, Reconciler } from "./indexing/index.js";
 import { createProjectActivity, type ProjectActivity } from "./lifecycle/index.js";
+import { createReclaimScheduler, type ReclaimScheduler } from "./maintenance-reclaim.js";
 import type { FileId, Project, ProjectId } from "./models.js";
 import { applyNetworkSettings } from "./network.js";
 import { BackgroundGate, PowerSource } from "./power.js";
@@ -105,6 +106,8 @@ export interface MaintenanceStatus {
   readonly lastRunAt: string | null;
   /** Bytes reclaimed by the last completed pass; null until one completes. */
   readonly lastFreedBytes: number | null;
+  /** #616: when the pending reclaim pass after an archive or purge runs; null when none. */
+  readonly reclaimDueAt: string | null;
 }
 
 export interface BackfillOptions {
@@ -221,6 +224,12 @@ export interface Runtime {
    * freed.
    */
   readonly compactVectors: () => Promise<{ beforeBytes: number; afterBytes: number }>;
+  /**
+   * #616: the debounced reclaim pass (`compactVectors`) after an archive
+   * or purge; one pass about a minute after the last request, never
+   * during a reconcile or another pass. Stopped by `close()`.
+   */
+  readonly reclaim: ReclaimScheduler;
   /** Snapshot of the background compaction pass — running flag + last result. */
   readonly maintenanceStatus: () => MaintenanceStatus;
   /**
@@ -851,6 +860,50 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
     lastFreedBytes: null as number | null,
   };
 
+  const compactVectors = async (): Promise<{ beforeBytes: number; afterBytes: number }> => {
+    maintenance.running = true;
+    maintenance.startedAt = new Date().toISOString();
+    try {
+      const vectorsBefore = pathSizeBytes(config.paths.vectorDir);
+      await vectors.compact();
+      const vectorsAfter = pathSizeBytes(config.paths.vectorDir);
+      // Same pass reclaims SQLite (#582, #583): orphan sweep, gated
+      // VACUUM, WAL truncate. Reported together so every caller (the
+      // timer, the admin button, MCP) shows total bytes freed.
+      // Best-effort: another connection (stdio MCP, a CLI command) can
+      // make VACUUM throw SQLITE_BUSY, and that must not discard the
+      // vector compaction that already succeeded.
+      const sqliteBefore = state.diskBytes();
+      try {
+        const sqlite = state.maintain();
+        if (sqlite.vacuumed || sqlite.orphanEnrichments > 0) {
+          console.error(
+            `[loctx compact] sqlite: vacuumed=${sqlite.vacuumed}, ` +
+              `orphan enrichments removed=${sqlite.orphanEnrichments}`,
+          );
+        }
+      } catch (err) {
+        console.error(`[loctx compact] sqlite maintenance skipped: ${(err as Error).message}`);
+      }
+      const beforeBytes = vectorsBefore + sqliteBefore;
+      const afterBytes = vectorsAfter + state.diskBytes();
+      maintenance.lastRunAt = new Date().toISOString();
+      maintenance.lastFreedBytes = Math.max(0, beforeBytes - afterBytes);
+      return { beforeBytes, afterBytes };
+    } finally {
+      maintenance.running = false;
+    }
+  };
+
+  // #616: one maintenance pass about a minute after the last archive or
+  // purge, instead of waiting up to a day for the periodic one.
+  const reclaim = createReclaimScheduler({
+    run: compactVectors,
+    busy: () =>
+      reconciler.status().running ? "reconcile" : maintenance.running ? "maintenance" : null,
+    allow: () => backgroundGate.allow("reclaim after archive/purge"),
+  });
+
   // Backfill (#health): active projects indexed before this scoring
   // model — no snapshot, or one from an older HEALTH_VERSION — get
   // scored once the runtime is up. Same debounce as everything else and
@@ -942,42 +995,11 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
       }
       return { enqueued };
     },
-    compactVectors: async () => {
-      maintenance.running = true;
-      maintenance.startedAt = new Date().toISOString();
-      try {
-        const vectorsBefore = pathSizeBytes(config.paths.vectorDir);
-        await vectors.compact();
-        const vectorsAfter = pathSizeBytes(config.paths.vectorDir);
-        // Same pass reclaims SQLite (#582, #583): orphan sweep, gated
-        // VACUUM, WAL truncate. Reported together so every caller (the
-        // timer, the admin button, MCP) shows total bytes freed.
-        // Best-effort: another connection (stdio MCP, a CLI command) can
-        // make VACUUM throw SQLITE_BUSY, and that must not discard the
-        // vector compaction that already succeeded.
-        const sqliteBefore = state.diskBytes();
-        try {
-          const sqlite = state.maintain();
-          if (sqlite.vacuumed || sqlite.orphanEnrichments > 0) {
-            console.error(
-              `[loctx compact] sqlite: vacuumed=${sqlite.vacuumed}, ` +
-                `orphan enrichments removed=${sqlite.orphanEnrichments}`,
-            );
-          }
-        } catch (err) {
-          console.error(`[loctx compact] sqlite maintenance skipped: ${(err as Error).message}`);
-        }
-        const beforeBytes = vectorsBefore + sqliteBefore;
-        const afterBytes = vectorsAfter + state.diskBytes();
-        maintenance.lastRunAt = new Date().toISOString();
-        maintenance.lastFreedBytes = Math.max(0, beforeBytes - afterBytes);
-        return { beforeBytes, afterBytes };
-      } finally {
-        maintenance.running = false;
-      }
-    },
-    maintenanceStatus: () => ({ ...maintenance }),
+    compactVectors,
+    reclaim,
+    maintenanceStatus: () => ({ ...maintenance, reclaimDueAt: reclaim.dueAt() }),
     close: async () => {
+      reclaim.stop();
       // Best-effort: publishes any pending batch to still-attached
       // listeners. The long-lived daemon tears down harder than this
       // (its shutdown SIGKILLs without runtime.close()) — losing the

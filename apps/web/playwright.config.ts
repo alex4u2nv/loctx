@@ -176,14 +176,28 @@ function prepareFixture(): void {
     "utf-8",
   );
 
+  // Fifth, "castaway" (#616): a second deleted folder, so the cleanup
+  // panel groups two and "Archive all" has more than one target.
+  const castaway = join(FIXTURE_ROOT, "castaway");
+  mkdirSync(join(castaway, "src"), { recursive: true });
+  mkdirSync(join(castaway, ".git"), { recursive: true });
+  writeFileSync(join(castaway, ".git", "HEAD"), "ref: refs/heads/main\n", "utf-8");
+  writeFileSync(
+    join(castaway, "src", "lagoon.ts"),
+    "// Lagoon survey. Counts coconuts along the reef.\nexport const coconuts = 7;\n",
+    "utf-8",
+  );
+
   // Index the fixtures before the daemon boots so the search page has
   // data, then deactivate "stale" through the CLI's no-daemon path.
   runCli("index", project);
   runCli("index", stale);
   runCli("index", napper);
   runCli("index", drifter);
+  runCli("index", castaway);
   runCli("deactivate", stale);
   rmSync(drifter, { recursive: true, force: true });
+  rmSync(castaway, { recursive: true, force: true });
 }
 
 /** Run a `loctx` subcommand against the isolated fixture env; throws on non-zero exit. */
@@ -234,6 +248,9 @@ export default defineConfig({
         LOCTX_DATA_DIR: DATA_DIR,
         LOCTX_CONFIG_DIR: CONFIG_DIR,
         LOCTX_EMBEDDING_PROVIDER: "fake",
+        // #616: a fast lifecycle tick, so the automatic missing-folder
+        // archive is observable. mode stays suggest: idle rules never run.
+        LOCTX_LIFECYCLE_TICK_MS: "2000",
       }).filter(([, v]) => v !== undefined),
     ) as Record<string, string>,
     stdout: "pipe",

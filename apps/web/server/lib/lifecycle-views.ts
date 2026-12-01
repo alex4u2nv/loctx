@@ -12,6 +12,7 @@ import {
   type LifecyclePlan,
   type LifecycleResult,
   type LifecycleScheduler,
+  type PlanVerb,
   type ProjectId,
   type ProjectLifecycle,
   type ProjectRecord,
@@ -57,6 +58,7 @@ export function toPlanView(plan: LifecyclePlan | null): LifecyclePlanView | null
       reason: a.reason,
       idleDays: a.idleDays,
       freesBytes: a.freesBytes,
+      automatic: a.automatic,
     })),
     footprintBytes: plan.footprintBytes,
     budgetBytes: plan.budgetBytes,
@@ -80,13 +82,18 @@ export function lifecycleSummary(config: Config, plan: LifecyclePlan | null): Li
     budgetBytes: policy.diskBudgetMb > 0 ? policy.diskBudgetMb * BYTES_PER_MB : null,
     overBudget: plan?.overBudget ?? false,
     planComputedAt: plan?.computedAt ?? null,
+    missingFolder: policy.missingFolder,
+    missingGraceMinutes: policy.missingGraceMinutes,
+    missingPurgeAfterDays: policy.missingPurgeAfterDays,
   };
 }
 
 /** A planned action still applies when the row is idle and in the state the verb starts from. */
-function suggestionApplies(verb: "wake" | "sleep" | "archive", rec: ProjectRecord): boolean {
+export function suggestionApplies(verb: PlanVerb, rec: ProjectRecord): boolean {
   if (verb === "wake") return rec.lifecycle === "sleeping";
   if (verb === "sleep") return rec.lifecycle === "awake";
+  if (verb === "restore") return rec.lifecycle === "archived";
+  if (verb === "purge") return true;
   return rec.lifecycle !== "archived";
 }
 

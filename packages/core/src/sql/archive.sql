@@ -197,7 +197,7 @@ DELETE FROM main.project_health WHERE project_id = ?;
 -- project_health import.
 UPDATE projects
    SET lifecycle = 'awake', lifecycle_op = NULL, lifecycle_changed_at = @at,
-       last_activity_at = @at, archive_bytes = NULL
+       last_activity_at = @at, archive_bytes = NULL, archive_reason = NULL
  WHERE id = @id;
 
 -- :name estimate_project_archive_bytes

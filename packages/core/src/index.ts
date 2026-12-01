@@ -23,6 +23,7 @@ export * from "./gitignore.js";
 export * from "./indexing/index.js";
 export * from "./lifecycle/index.js";
 export * from "./log.js";
+export * from "./maintenance-reclaim.js";
 export * from "./models.js";
 export * from "./network.js";
 export * from "./paths.js";

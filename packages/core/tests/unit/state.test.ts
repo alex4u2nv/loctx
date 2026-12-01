@@ -1974,6 +1974,8 @@ describe("StateStore project lifecycle columns (#592)", () => {
       "lifecycleOp",
       "archiveBytes",
       "rebuildPendingAt",
+      "missingSince",
+      "archiveReason",
     ]);
     expect(store.getProjectRecord(makeProject().id)).toEqual(row);
     expect(store.getProjectRecord(projectId("nope"))).toBeNull();
@@ -2031,6 +2033,84 @@ describe("StateStore project lifecycle columns (#592)", () => {
       lastActivityAt: "2026-03-01T00:00:00.000Z",
       pinned: true,
     });
+    store.close();
+  });
+
+  it("v16 (#616): a fresh DB has missing_since and archive_reason, null on new rows", () => {
+    expect(SCHEMA_VERSION).toBe(16);
+    const store = new StateStore(join(tmp, "state.db"));
+    expect(projectColumns(store)).toEqual(
+      expect.arrayContaining(["missing_since", "archive_reason"]),
+    );
+    store.upsertProjectWithActive(makeProject(), true);
+    expect(store.getProjectRecord(makeProject().id)).toMatchObject({
+      missingSince: null,
+      archiveReason: null,
+    });
+    store.close();
+  });
+
+  it("v16 (#616): a v15 DB upgrades in place; rows keep their data; a walk-back skips the ALTERs", async () => {
+    const dbPath = join(tmp, "state.db");
+    {
+      const store = new StateStore(dbPath);
+      store.upsertProjectWithActive(makeProject(), true);
+      store.setProjectPinned(makeProject().id, true);
+      store.close();
+    }
+    // A v15 shape: drop the two v16 columns and walk user_version back.
+    {
+      const Database = (await import("better-sqlite3")).default;
+      const raw = new Database(dbPath);
+      raw.exec("ALTER TABLE projects DROP COLUMN missing_since");
+      raw.exec("ALTER TABLE projects DROP COLUMN archive_reason");
+      raw.exec("PRAGMA user_version = 15");
+      raw.close();
+    }
+    const upgraded = new StateStore(dbPath);
+    expect(rawDb(upgraded).prepare("PRAGMA user_version").get()?.["user_version"]).toBe(16);
+    expect(upgraded.getProjectRecord(makeProject().id)).toMatchObject({
+      pinned: true,
+      missingSince: null,
+      archiveReason: null,
+    });
+    const at = new Date("2026-12-01T10:00:00.000Z");
+    expect(upgraded.setProjectMissing(makeProject().id, at)).toBe(true);
+    upgraded.close();
+    // Walked back over v16 with the columns present: the rung is skipped
+    // (no duplicate-column error) and the stamp survives.
+    {
+      const Database = (await import("better-sqlite3")).default;
+      const raw = new Database(dbPath);
+      raw.exec("PRAGMA user_version = 15");
+      raw.close();
+    }
+    const again = new StateStore(dbPath);
+    expect(again.getProjectRecord(makeProject().id)?.missingSince).toBe(at.toISOString());
+    again.close();
+  });
+
+  it("setProjectMissing stamps the first sighting only and clears; archive_reason follows commit and restore", () => {
+    const store = new StateStore(join(tmp, "state.db"));
+    const p = makeProject();
+    store.upsertProjectWithActive(p, true);
+    const t1 = new Date("2026-12-01T10:00:00.000Z");
+    const t2 = new Date("2026-12-01T11:00:00.000Z");
+    expect(store.setProjectMissing(p.id, t1)).toBe(true);
+    expect(store.setProjectMissing(p.id, t2)).toBe(false);
+    expect(store.getProjectRecord(p.id)?.missingSince).toBe(t1.toISOString());
+    expect(store.setProjectMissing(p.id, null)).toBe(true);
+    expect(store.setProjectMissing(p.id, null)).toBe(false);
+    expect(store.getProjectRecord(p.id)?.missingSince).toBeNull();
+
+    store.commitArchive(p.id, t1, 1234, "folder-missing");
+    expect(store.getProjectRecord(p.id)).toMatchObject({
+      lifecycle: "archived",
+      archiveBytes: 1234,
+      archiveReason: "folder-missing",
+    });
+    store.discardArchiveState(p.id, t2);
+    expect(store.getProjectRecord(p.id)).toMatchObject({ lifecycle: "awake", archiveReason: null });
     store.close();
   });
 

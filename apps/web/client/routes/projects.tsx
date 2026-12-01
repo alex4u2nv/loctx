@@ -15,6 +15,7 @@ import { ConnectEditorModal } from "../components/connect-editor-modal";
 import { type Column, DataTable } from "../components/data-table";
 import { Icon, type IconName } from "../components/icon";
 import { IconButton } from "../components/icon-button";
+import { IndexCleanup } from "../components/index-cleanup";
 import { useLiveRefreshEvent } from "../components/live-refresh";
 import { type OverflowItem, OverflowMenu } from "../components/overflow-menu";
 import { type NavSection, SectionNav } from "../components/section-nav";
@@ -34,7 +35,6 @@ import {
   confirmArchive,
   type LifecycleHandlers,
   LifecyclePolicyLine,
-  LifecycleSuggestions,
   type LifecycleTarget,
   lifecycleMenuItems,
   PinMark,
@@ -297,11 +297,7 @@ export function ProjectsPage() {
             ) : null}
 
             {analyzers !== null ? <AnalyzerActivity queue={analyzers} /> : null}
-            <LifecycleSuggestions
-              summary={data.lifecycle}
-              rows={[...data.active, ...data.inactive, ...data.orphaned]}
-              handlers={lifecycleHandlers}
-            />
+            <IndexCleanup variant="projects" onChanged={fetched.reload} />
 
             <div className="card-stack">
               <div className="card">

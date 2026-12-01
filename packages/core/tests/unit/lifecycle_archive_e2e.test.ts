@@ -301,7 +301,7 @@ describe("archive → restore with the project folder missing (#616 R6)", () => 
     // One line per transition, with name, states and duration.
     expect(logs.filter((l) => l.startsWith("[loctx lifecycle] "))).toEqual([
       expect.stringMatching(
-        /^\[loctx lifecycle\] archive demo: awake → archived in \d+\.\ds \(user\)$/,
+        /^\[loctx lifecycle\] archive demo: awake → archived, \d+\.\d MB archive in \d+\.\ds \(user\)$/,
       ),
       expect.stringMatching(
         /^\[loctx lifecycle\] restore demo: archived → awake in \d+\.\ds \(user\)$/,
@@ -380,6 +380,75 @@ describe("archive → restore with the project folder missing (#616 R6)", () => 
       archiveBytes: null,
     });
     expect(await counts()).toEqual({ files: 0, chunks: 0, enrichments: 0, vectors: 0 });
+  }, 60_000);
+});
+
+describe("purge and reclaim requests (#616)", () => {
+  it("archive records folder-missing when the root is gone and asks for a reclaim; purge removes everything", async () => {
+    const freed: string[] = [];
+    const logs: string[] = [];
+    const svc = new ProjectLifecycle({
+      state: runtime.state,
+      vectors: runtime.vectors,
+      reconciler: runtime.reconciler,
+      identity: runtime.embeddings.identity,
+      paths: runtime.config.paths,
+      watchers: NO_WATCHERS,
+      backfillAnalyzers: runtime.backfillAnalyzers,
+      onDataFreed: (what) => freed.push(what),
+      log: (line) => logs.push(line),
+    });
+    rmSync(project.root, { recursive: true, force: true });
+    await svc.archive(project.id, { reason: "folder-missing", note: "folder missing 1h 0m" });
+    expect(runtime.state.getProjectRecord(project.id)).toMatchObject({
+      lifecycle: "archived",
+      archiveReason: "folder-missing",
+    });
+    const archive = archivePathsFor(runtime.config.paths, project.id).archive;
+    expect(existsSync(archive)).toBe(true);
+    expect(logs.at(-1)).toMatch(
+      /^\[loctx lifecycle\] archive demo: awake → archived, \d+\.\d MB archive in \d+\.\ds \(folder-missing, folder missing 1h 0m\)$/,
+    );
+
+    const out = await svc.purge(project.id, {
+      reason: "folder-missing",
+      note: "folder missing 30d 0h",
+    });
+    expect(out).toMatchObject({ projectName: "demo", files: 0, chunks: 0 });
+    expect(out.archiveBytes).toBeGreaterThan(0);
+    expect(runtime.state.getProjectRecord(project.id)).toBeNull();
+    expect(existsSync(archive)).toBe(false);
+    expect(await runtime.vectors.countProjectVectors(project.id)).toBe(0);
+    expect(freed).toEqual(["archive", "purge"]);
+    expect(logs.at(-1)).toMatch(
+      /^\[loctx lifecycle\] purge demo: removed 0 files, 0 chunks, \d+\.\d MB archive in \d+\.\ds \(folder-missing, folder missing 30d 0h\)$/,
+    );
+    await expect(svc.purge(project.id, { reason: "user" })).rejects.toMatchObject({
+      code: "not_found",
+    });
+  }, 60_000);
+
+  it("purge of a live project drops its rows and vectors; a concurrent op is refused as busy", async () => {
+    const svc = new ProjectLifecycle({
+      state: runtime.state,
+      vectors: runtime.vectors,
+      reconciler: runtime.reconciler,
+      identity: runtime.embeddings.identity,
+      paths: runtime.config.paths,
+      watchers: NO_WATCHERS,
+      backfillAnalyzers: runtime.backfillAnalyzers,
+      log: () => undefined,
+    });
+    const purging = svc.purge(project.id, { reason: "user" });
+    await expect(svc.archive(project.id, { reason: "user" })).rejects.toMatchObject({
+      code: "busy",
+    });
+    expect(() => svc.preflightPurge(project.id)).toThrow(/purge already in flight/);
+    const out = await purging;
+    expect(out.files).toBe(32);
+    expect(out.archiveBytes).toBeNull();
+    expect(runtime.state.countProjectRows(project.id)).toEqual({ files: 0, chunks: 0 });
+    expect(await runtime.vectors.countProjectVectors(project.id)).toBe(0);
   }, 60_000);
 });
 

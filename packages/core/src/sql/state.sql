@@ -332,6 +332,16 @@ UPDATE projects
        lifecycle_changed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
  WHERE last_activity_at IS NULL;
 
+-- :name schema_v16
+-- Missing project folders (#616). `missing_since`: when the lifecycle
+-- tick first saw the recorded root not be a directory; cleared when it
+-- is one again, so the grace survives daemon restarts. `archive_reason`:
+-- 'folder-missing' when the root was missing as the archive committed,
+-- else the transition reason; the folder coming back restores only the
+-- former. Plain ALTERs: no table rewrite.
+ALTER TABLE projects ADD COLUMN missing_since TEXT;
+ALTER TABLE projects ADD COLUMN archive_reason TEXT;
+
 -- :name schema_v15
 -- External-content chunks_fts (#610). #587's contentless-delete table
 -- never decremented its row count or token totals on delete, so bm25()
@@ -391,13 +401,13 @@ SELECT id, name, root FROM projects WHERE id = ?;
 -- :name list_projects
 SELECT id, name, root, last_indexed_at, last_reconciled_at, active,
        lifecycle, lifecycle_changed_at, lifecycle_pinned, last_activity_at,
-       lifecycle_op, archive_bytes, rebuild_pending_at
+       lifecycle_op, archive_bytes, rebuild_pending_at, missing_since, archive_reason
 FROM projects ORDER BY root;
 
 -- :name get_project_record
 SELECT id, name, root, last_indexed_at, last_reconciled_at, active,
        lifecycle, lifecycle_changed_at, lifecycle_pinned, last_activity_at,
-       lifecycle_op, archive_bytes, rebuild_pending_at
+       lifecycle_op, archive_bytes, rebuild_pending_at, missing_since, archive_reason
 FROM projects WHERE id = ?;
 
 -- :name touch_project
@@ -419,7 +429,8 @@ UPDATE projects SET lifecycle_op = ? WHERE id = ?;
 -- Archive commit point (#594 A6). The op stays 'archiving' until the
 -- purge after it finishes (A9).
 UPDATE projects
-   SET lifecycle = 'archived', lifecycle_changed_at = ?, archive_bytes = ?
+   SET lifecycle = 'archived', lifecycle_changed_at = ?, archive_bytes = ?,
+       archive_reason = ?
  WHERE id = ?;
 
 -- :name fallback_project_restore
@@ -427,15 +438,22 @@ UPDATE projects
 -- re-indexes every file from disk.
 UPDATE projects
    SET lifecycle = 'awake', lifecycle_op = NULL, lifecycle_changed_at = @at,
-       archive_bytes = NULL, rebuild_pending_at = @at
+       archive_bytes = NULL, archive_reason = NULL, rebuild_pending_at = @at
  WHERE id = @id;
 
 -- :name discard_project_archive
 -- Un-archive without restoring (#594 discardArchive: purge, rebuild).
 UPDATE projects
    SET lifecycle = 'awake', lifecycle_op = NULL, lifecycle_changed_at = ?,
-       archive_bytes = NULL
+       archive_bytes = NULL, archive_reason = NULL
  WHERE id = ? AND (lifecycle = 'archived' OR lifecycle_op IS NOT NULL);
+
+-- :name set_project_missing_since
+-- #616: stamp the first tick that saw the root missing; later ticks keep it.
+UPDATE projects SET missing_since = ? WHERE id = ? AND missing_since IS NULL;
+
+-- :name clear_project_missing_since
+UPDATE projects SET missing_since = NULL WHERE id = ? AND missing_since IS NOT NULL;
 
 -- :name count_project_files
 SELECT COUNT(*) AS n FROM files WHERE project_id = ?;

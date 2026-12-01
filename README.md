@@ -177,6 +177,9 @@ lifecycle:
   sleep_after_days: 7      # idle days before a project sleeps; 0 = never
   archive_after_days: 30   # idle days before it is archived; 0 = never by age
   disk_budget_mb: 0        # archive least-recently-used projects to fit; 0 = no budget
+  missing_folder: archive  # folder gone: archive | purge | suggest | ignore
+  missing_grace_minutes: 60      # how long it must stay missing first
+  missing_purge_after_days: 30   # purge a still-missing archive after this; 0 = keep
 
 resources:
   on_battery: defer   # defer: background upkeep waits for mains; normal: run as on mains
@@ -193,9 +196,13 @@ loctx wake [path] [--no-wait]     # an archived project is restored (needs the d
 loctx archive [path] [--no-wait]  # needs the daemon; undo with `loctx restore`
 loctx restore [path] [--no-wait]  # needs the daemon
 loctx pin [path] / loctx unpin [path]   # pinned projects are never slept or archived automatically
+loctx archive --missing           # every project whose folder is missing (pinned ones skipped)
+loctx purge --missing --force     # delete them instead; cannot be undone
 ```
 
-`wake`, `archive` and `restore` wait for the result and print it (`demo: archived → awake, 0 files re-embedded (1.4s)`). Ctrl-C, or `--timeout <seconds>` (default 1800) running out, stops waiting; the daemon finishes on its own and `loctx lifecycle` shows the outcome. Without a daemon, `loctx search` notices say a sleeping or archived project is not being refreshed and give the command that does it. The same transitions are in each `/projects` row's ⋮ menu (archive asks first). Settings live on the Config page (`/config#cfg-lifecycle`). HTTP: `POST /api/projects/{sleep,wake,archive,restore,pin}` with `{ path }` (`pin` also takes `pinned`), `GET /api/lifecycle`, `POST /api/lifecycle/plan`. `wake`, `archive` and `restore` check their preconditions and answer `202` once accepted; errors are `{ error, detail }` with 404 (`not_found`), 409 (`not_activated`, `wrong_state`, `busy`, `pinned`), 507 (`insufficient_disk`) or 503 (`unavailable`).
+Deleting a project's folder cleans up its index on its own. With the default `missing_folder: archive`, a project whose folder has been missing for `missing_grace_minutes` (60) is archived, restored if the folder comes back, and purged once it has been missing for `missing_purge_after_days` (30; 0 keeps the archive). `purge` deletes the index at the grace instead, `suggest` only lists an archive, `ignore` does nothing. This runs in `suggest` and `auto` modes; `mode: off` turns it off. A purge or archive is followed about a minute later by one maintenance pass that hands the freed space back. The dashboard's Index cleanup card and `/projects` show the missing folders with "Archive all" and "Delete all", and `loctx lifecycle` says what happens next (`archive in 43 min (folder-missing)`).
+
+`wake`, `archive` and `restore` wait for the result and print it (`demo: archived → awake, 0 files re-embedded (1.4s)`). Ctrl-C, or `--timeout <seconds>` (default 1800) running out, stops waiting; the daemon finishes on its own and `loctx lifecycle` shows the outcome. Without a daemon, `loctx search` notices say a sleeping or archived project is not being refreshed and give the command that does it. The same transitions are in each `/projects` row's ⋮ menu (archive asks first). Settings live on the Config page (`/config#cfg-lifecycle`). HTTP: `POST /api/projects/{sleep,wake,archive,restore,pin}` with `{ path }` (`pin` also takes `pinned`), `GET /api/lifecycle`, `POST /api/lifecycle/plan`, `POST /api/projects/bulk` with `{ verb: "archive" | "purge", paths }` or `{ verb, missing: true }` (one result per project), and `GET /api/lifecycle/cleanup`. `wake`, `archive` and `restore` check their preconditions and answer `202` once accepted; errors are `{ error, detail }` with 404 (`not_found`), 409 (`not_activated`, `wrong_state`, `busy`, `pinned`), 507 (`insufficient_disk`) or 503 (`unavailable`).
 
 `loctx config show` prints the effective merged config with the source of each leaf. Storage paths resolve via [`env-paths`](https://github.com/sindresorhus/env-paths); see [docs/PRIVACY.md](docs/PRIVACY.md) for the table and uninstall procedure.
 

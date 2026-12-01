@@ -32,6 +32,14 @@ export interface ProjectRecord extends Project {
   readonly lifecycleOp: PersistedLifecycleOp | null;
   readonly archiveBytes: number | null;
   readonly rebuildPendingAt: string | null;
+  /** #616: when the lifecycle tick first saw the root missing; null while present. */
+  readonly missingSince: string | null;
+  /**
+   * #616: why the project is archived: `folder-missing` when its root was
+   * missing as the archive committed, else the transition reason. Null
+   * unless archived.
+   */
+  readonly archiveReason: string | null;
 }
 
 export interface FileState {

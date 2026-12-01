@@ -12,23 +12,37 @@
 
 import {
   type Config,
+  isDirectory,
   LifecycleError,
   type LifecycleErrorCode,
   type LifecycleScheduler,
   type LifecycleVerb,
   makeProject,
+  missingOutlookOf,
   type Project,
   type ProjectLifecycle,
+  type ProjectRecord,
   type Runtime,
 } from "@loctx/core";
 import type { Context, Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import type { LifecycleAccepted, LifecyclePayload } from "../../shared/contracts.js";
+import type {
+  CleanupMissingRow,
+  CleanupPayload,
+  CleanupSuggestion,
+  LifecycleAccepted,
+  LifecycleBulkItem,
+  LifecycleBulkResponse,
+  LifecycleOpView,
+  LifecyclePayload,
+} from "../../shared/contracts.js";
 import { confinedPath } from "../lib/confined-path.js";
-import { BadRequestError, jsonBody } from "../lib/http-errors.js";
+import { BadRequestError, ForbiddenError, jsonBody } from "../lib/http-errors.js";
+import { archiveSizeBytes, attributeIndexBytes, indexSizeBytes } from "../lib/index-size.js";
 import {
   lifecycleSummary,
   makePlanRefresher,
+  suggestionApplies,
   toPlanView,
   toResultView,
 } from "../lib/lifecycle-views.js";
@@ -61,11 +75,25 @@ function projectView(p: Project): { id: string; name: string; root: string } {
   return { id: p.id, name: p.name, root: p.root };
 }
 
-function logDetached(verb: LifecycleVerb, project: Project): (err: unknown) => void {
+function logDetached(verb: LifecycleVerb | "purge", project: Project): (err: unknown) => void {
   return (err) =>
     console.error(
       `[loctx lifecycle] ${verb} of ${project.name} failed: ${err instanceof Error ? err.message : String(err)}`,
     );
+}
+
+/** #616: recorded projects whose root is not an existing directory, by root. */
+function missingRecords(rt: Runtime): ProjectRecord[] {
+  return rt.state.listProjects().filter((r) => !isDirectory(r.root));
+}
+
+/**
+ * #616: bytes a project holds: its share of the live index, plus its
+ * archive file once archived. One measurement per call of the factory.
+ */
+function projectBytes(rt: Runtime): (rec: ProjectRecord) => number {
+  const shares = attributeIndexBytes(indexSizeBytes(rt.config), rt.state.chunkCountsByProject());
+  return (rec) => (shares.get(rec.id) ?? 0) + (rec.archiveBytes ?? 0);
 }
 
 export function mountProjectLifecycle(
@@ -160,6 +188,177 @@ export function mountProjectLifecycle(
     rt.state.touchProject(project.id, new Date());
     plans.now();
     return c.json({ ok: true, project: projectView(project), pinned });
+  });
+
+  /**
+   * #616: archive or purge several projects in one request: explicit
+   * `paths`, or `missing: true` for every recorded project whose folder
+   * is gone (archive: only those with live data). Each project is
+   * checked on its own; pinned ones are skipped and named. Accepted ops
+   * start detached and queue on the archive/restore mutex; there is no
+   * per-request cap. 202 with one result per project.
+   */
+  app.post("/api/projects/bulk", async (c) => {
+    const body = await jsonBody(c);
+    const verb = body["verb"];
+    if (verb !== "archive" && verb !== "purge") {
+      throw new BadRequestError("verb must be archive or purge");
+    }
+    const missingAll = body["missing"] === true;
+    const rawPaths = body["paths"];
+    if (!missingAll && (!Array.isArray(rawPaths) || rawPaths.some((p) => typeof p !== "string"))) {
+      throw new BadRequestError("paths must be an array of strings, or pass missing: true");
+    }
+    if (lifecycle === undefined) return unavailable(c);
+    const rt = await getRuntime();
+    const bytesOf = projectBytes(rt);
+    const fileStats = rt.state.fileStatsByProject();
+    const hasFiles = (r: ProjectRecord): boolean => (fileStats.get(r.id)?.files ?? 0) > 0;
+    const roots: string[] = missingAll
+      ? missingRecords(rt)
+          .filter((r) => verb === "purge" || (r.lifecycle !== "archived" && hasFiles(r)))
+          .map((r) => r.root)
+      : (rawPaths as string[]).map((p) => p.trim()).filter((p) => p !== "");
+    const acceptedAt = new Date().toISOString();
+    const results: LifecycleBulkItem[] = roots.map((raw): LifecycleBulkItem => {
+      const refuse = (
+        error: string,
+        detail: string,
+        rec: ProjectRecord | null = null,
+      ): LifecycleBulkItem => ({
+        root: rec?.root ?? raw,
+        id: rec?.id ?? null,
+        name: rec?.name ?? null,
+        accepted: false,
+        error,
+        detail,
+        bytes: rec !== null ? bytesOf(rec) : 0,
+      });
+      let project: Project;
+      try {
+        project = makeProject(confinedPath(config, raw));
+      } catch (err) {
+        if (err instanceof ForbiddenError) return refuse("forbidden", err.message);
+        throw err;
+      }
+      const rec = rt.state.getProjectRecord(project.id);
+      if (rec === null) return refuse("not_found", `no project recorded at ${project.root}`);
+      if (rec.pinned) return refuse("pinned", `${rec.name} is pinned; unpin it first`, rec);
+      try {
+        if (verb === "archive") {
+          lifecycle.preflight(rec.id, "archive");
+          void lifecycle
+            .archive(rec.id, { reason: "user" })
+            .then(() => plans.now(), logDetached("archive", project));
+        } else {
+          lifecycle.preflightPurge(rec.id);
+          void lifecycle
+            .purge(rec.id, { reason: "user" })
+            .then(() => plans.now(), logDetached("purge", project));
+        }
+      } catch (err) {
+        if (!(err instanceof LifecycleError)) throw err;
+        return refuse(err.code, err.message, rec);
+      }
+      return {
+        root: rec.root,
+        id: rec.id,
+        name: rec.name,
+        accepted: true,
+        error: null,
+        detail: null,
+        bytes: bytesOf(rec),
+      };
+    });
+    const payload: LifecycleBulkResponse = { verb, acceptedAt, results };
+    return c.json(payload, 202);
+  });
+
+  /** #616: everything the dashboard and /projects cleanup panel render. */
+  app.get("/api/lifecycle/cleanup", async (c) => {
+    plans.ifMissing();
+    const rt = await getRuntime();
+    const policy = config.lifecycle;
+    const now = new Date();
+    const bytesOf = projectBytes(rt);
+    const fileStats = rt.state.fileStatsByProject();
+    const inflight = new Map<string, LifecycleOpView>(
+      (lifecycle?.inflight() ?? []).map((i) => [i.projectId, i.op]),
+    );
+    const missing: CleanupMissingRow[] = missingRecords(rt).map((rec) => {
+      const outlook = missingOutlookOf(
+        {
+          missing: true,
+          missingSince: rec.missingSince,
+          pinned: rec.pinned,
+          lifecycle: rec.lifecycle,
+          hasData: (fileStats.get(rec.id)?.files ?? 0) > 0,
+        },
+        policy,
+        now,
+      );
+      const last = lifecycle?.lastResult(rec.id) ?? null;
+      return {
+        id: rec.id,
+        name: rec.name,
+        root: rec.root,
+        state: rec.lifecycle,
+        op: inflight.get(rec.id) ?? rec.lifecycleOp,
+        pinned: rec.pinned,
+        bytes: bytesOf(rec),
+        missingSince: rec.missingSince,
+        outlook,
+        lastError:
+          lifecycle?.lastPurgeError(rec.id) ??
+          (last !== null && "error" in last ? last.error : null),
+      };
+    });
+    const missingIds = new Set(missing.map((m) => m.id));
+    const plan = scheduler?.lastPlan() ?? null;
+    const records = new Map(rt.state.listProjects().map((r) => [r.id as string, r]));
+    const suggestions: CleanupSuggestion[] = (plan?.actions ?? []).flatMap((a) => {
+      const rec = records.get(a.projectId);
+      if (rec === undefined || a.automatic || missingIds.has(rec.id)) return [];
+      if (inflight.has(rec.id) || rec.lifecycleOp !== null || !suggestionApplies(a.verb, rec)) {
+        return [];
+      }
+      return [
+        {
+          verb: a.verb,
+          reason: a.reason,
+          idleDays: a.idleDays,
+          freesBytes: a.freesBytes,
+          project: { id: rec.id, name: rec.name, root: rec.root },
+        },
+      ];
+    });
+    const summary = lifecycleSummary(config, plan);
+    const m = rt.maintenanceStatus();
+    const payload: CleanupPayload = {
+      policy: {
+        mode: policy.mode,
+        missingFolder: policy.missingFolder,
+        missingGraceMinutes: policy.missingGraceMinutes,
+        missingPurgeAfterDays: policy.missingPurgeAfterDays,
+      },
+      missing,
+      suggestions: policy.mode === "suggest" ? suggestions : [],
+      indexBytes: indexSizeBytes(config),
+      archiveBytes: archiveSizeBytes(config),
+      reclaimableBytes: missing
+        .filter((r) => r.state !== "archived")
+        .reduce((sum, r) => sum + r.bytes, 0),
+      footprintBytes: summary.footprintBytes,
+      budgetBytes: summary.budgetBytes,
+      overBudget: summary.overBudget,
+      maintenance: {
+        running: m.running,
+        lastRunAt: m.lastRunAt,
+        lastFreedBytes: m.lastFreedBytes,
+        reclaimDueAt: m.reclaimDueAt,
+      },
+    };
+    return c.json(payload);
   });
 
   app.get("/api/lifecycle", (c) => {

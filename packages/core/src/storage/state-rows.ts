@@ -38,6 +38,8 @@ export interface ProjectRecordRow {
   lifecycle_op: string | null;
   archive_bytes: number | null;
   rebuild_pending_at: string | null;
+  missing_since: string | null;
+  archive_reason: string | null;
 }
 
 /**
@@ -59,6 +61,8 @@ export function projectRecordFromRow(r: ProjectRecordRow): ProjectRecord {
     lifecycleOp: isPersistedLifecycleOp(r.lifecycle_op) ? r.lifecycle_op : null,
     archiveBytes: r.archive_bytes === null ? null : Number(r.archive_bytes),
     rebuildPendingAt: r.rebuild_pending_at,
+    missingSince: r.missing_since ?? null,
+    archiveReason: r.archive_reason ?? null,
   };
 }
 

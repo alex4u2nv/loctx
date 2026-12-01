@@ -241,6 +241,8 @@ export function mountOps(
     if (busy !== null) return c.json({ error: busy }, 409);
     await rt.vectors.deleteProjectChunks(project.id);
     rt.state.deleteProject(project.id);
+    // #616: reclaim the freed space about a minute after the last purge.
+    rt.reclaim.request("purge");
     return c.json({
       ok: true,
       project: { id: project.id, name: project.name, root: project.root },

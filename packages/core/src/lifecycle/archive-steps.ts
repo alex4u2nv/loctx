@@ -192,7 +192,7 @@ export class ArchiveSteps {
 
   // ---- archive ----------------------------------------------------------
 
-  async archive(id: ProjectId): Promise<ArchiveOutcome> {
+  async archive(id: ProjectId, reason: string | null = null): Promise<ArchiveOutcome> {
     const { state, vectors, identity, paths, watchers } = this.deps;
     // A0: re-read under the mutex; the row may have changed while queued.
     const rec = this.checkArchivable(id);
@@ -290,7 +290,10 @@ export class ArchiveSteps {
 
     try {
       // A6: commit point.
-      state.commitArchive(id, this.deps.clock(), archiveBytes);
+      // #616: a root missing at commit time makes the reason folder-missing,
+      // so the folder coming back restores it (an idle archive does not).
+      const why = this.deps.rootExists(rec.root) ? reason : "folder-missing";
+      state.commitArchive(id, this.deps.clock(), archiveBytes, why);
       this.step("archive", "A6");
       const warnings: string[] = [];
       try {
