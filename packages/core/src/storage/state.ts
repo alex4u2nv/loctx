@@ -14,6 +14,7 @@ import {
   identityToString,
   type Project,
   type ProjectId,
+  parseIdentityString,
   fileId as toFileId,
   projectId as toProjectId,
 } from "../models.js";
@@ -1397,6 +1398,31 @@ export class StateStore {
    */
   listCollections(): string[] {
     return this.readAll<{ name: string }>("list_collections").map((r) => r.name);
+  }
+
+  /**
+   * Most recently registered identity for this provider/model/normalize,
+   * or null. Lets the runtime learn an off-catalog model's dimension
+   * without loading the model (#588).
+   */
+  findCollectionIdentity(
+    provider: string,
+    model: string,
+    normalize: boolean,
+  ): EmbeddingIdentity | null {
+    const rows = this.readAll<{ identity: string }>("list_collection_identities");
+    for (const row of rows) {
+      const parsed = parseIdentityString(row.identity);
+      if (
+        parsed !== null &&
+        parsed.provider === provider &&
+        parsed.model === model &&
+        parsed.normalize === normalize
+      ) {
+        return parsed;
+      }
+    }
+    return null;
   }
 }
 

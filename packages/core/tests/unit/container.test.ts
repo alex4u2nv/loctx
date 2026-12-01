@@ -16,7 +16,7 @@
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LIZARD_VERSION, parseLizardCsv } from "../../src/analyzers/lizard.js";
 import { DEFAULT_QUALITY_THRESHOLDS } from "../../src/analyzers/quality.js";
 import type { AnalyzerConfig } from "../../src/config.js";
@@ -24,9 +24,23 @@ import { loadConfig } from "../../src/config.js";
 import { ANALYZERS, buildRuntime, ToolProbeCache } from "../../src/container.js";
 import { fileIdFor } from "../../src/discovery.js";
 import { projectId } from "../../src/models.js";
+import { setAllowedOutboundReasons } from "../../src/network.js";
+import { markModelTrusted } from "../../src/trusted-models.js";
 import { watcherBus } from "../../src/watcher/index.js";
 import { makeTestConfig } from "../helpers/config.js";
 import { mkTmpDir, rmTmpDir } from "../helpers/tmp.js";
+
+// #588 R3: an off-catalog model with no collections row still loads at
+// boot. The mock counts session builds; the "never imported" checks for
+// registry / known models live in container_model_boot.test.ts, where no
+// test loads the model.
+const transformers = vi.hoisted(() => ({ pipelineCalls: 0 }));
+vi.mock("@huggingface/transformers", () => ({
+  pipeline: async () => {
+    transformers.pipelineCalls += 1;
+    throw new Error("test: no real model in container tests");
+  },
+}));
 
 /** Deliberately not a real binary so probes fail fast (ENOENT). */
 const MISSING_SEMGREP = "loctx-test-missing-semgrep";
@@ -672,5 +686,29 @@ describe("duplicates persistence (#586)", () => {
     } finally {
       await runtime.close();
     }
+  });
+});
+
+describe("buildRuntime eager load for an unknown off-catalog model (#588 R3)", () => {
+  afterEach(() => {
+    setAllowedOutboundReasons([]);
+  });
+
+  it("an off-catalog model never indexed before still loads at boot", async () => {
+    const dataDir = join(tmp, "data");
+    mkdirSync(dataDir, { recursive: true });
+    markModelTrusted(dataDir, "someone/brand-new-model");
+    transformers.pipelineCalls = 0;
+    const config = makeTestConfig(join(tmp, "ws"), dataDir, {
+      embedding: Object.freeze({
+        provider: "huggingface-transformers",
+        model: "someone/brand-new-model",
+        normalize: true,
+        idleUnloadMinutes: 10,
+      }),
+    });
+    // The mocked pipeline() throws, so the eager boot load surfaces it.
+    await expect(buildRuntime(config)).rejects.toThrow("test: no real model in container tests");
+    expect(transformers.pipelineCalls).toBe(1);
   });
 });

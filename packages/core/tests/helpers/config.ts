@@ -32,6 +32,7 @@ export function makeTestConfig(
       provider: "fake",
       model: "hash",
       normalize: true,
+      idleUnloadMinutes: 0,
       providerOverride: "fake",
     }),
     watcher: Object.freeze({ debounceMs: 0 }),

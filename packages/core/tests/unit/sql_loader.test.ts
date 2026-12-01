@@ -33,6 +33,7 @@ describe("loadQueries against bundled state.sql", () => {
       "list_chunks",
       "get_collection_identity",
       "insert_collection",
+      "list_collection_identities",
     ];
     for (const name of expected) {
       expect(typeof queries[name]).toBe("string");

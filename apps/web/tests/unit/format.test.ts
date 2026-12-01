@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { formatBytes, formatCompact, formatPercent } from "../../client/lib/format.js";
+import {
+  embeddingStateLabel,
+  formatBytes,
+  formatCompact,
+  formatPercent,
+} from "../../client/lib/format.js";
 
 describe("formatCompact", () => {
   it("prints small counts verbatim", () => {
@@ -47,5 +52,23 @@ describe("formatBytes", () => {
     expect(formatBytes(512)).toBe("512 B");
     expect(formatBytes(12 * 1024)).toBe("12 KB");
     expect(formatBytes(1.25 * 1024 ** 3)).toBe("1.3 GB");
+  });
+});
+
+describe("embeddingStateLabel (#588)", () => {
+  it("shows starting while the runtime has not been built", () => {
+    expect(embeddingStateLabel({ embeddingReady: false, embeddingLoaded: false })).toBe(
+      "(starting)",
+    );
+  });
+
+  it("shows loaded while the session is held", () => {
+    expect(embeddingStateLabel({ embeddingReady: true, embeddingLoaded: true })).toBe("(loaded)");
+  });
+
+  it("shows unloaded after an idle unload", () => {
+    expect(embeddingStateLabel({ embeddingReady: true, embeddingLoaded: false })).toBe(
+      "(unloaded; loads on next search or index)",
+    );
   });
 });

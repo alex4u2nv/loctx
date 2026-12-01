@@ -36,6 +36,31 @@ export function identityToString(identity: EmbeddingIdentity): string {
   return `${identity.provider}|${identity.model}|d=${identity.dimension}|n=${norm}`;
 }
 
+/**
+ * Parse `provider|model|d=<n>|n=<0|1>`; null when the string is not in
+ * that shape. Inverse of {@link identityToString}. Splits from both ends
+ * and rejoins the middle as the model name, so a `|` inside a model id
+ * cannot shift the fields.
+ */
+export function parseIdentityString(s: string): EmbeddingIdentity | null {
+  const parts = s.split("|");
+  if (parts.length < 4) return null;
+  const provider = parts[0] ?? "";
+  const dimField = parts.at(-2) ?? "";
+  const normField = parts.at(-1) ?? "";
+  const model = parts.slice(1, -2).join("|");
+  if (provider === "" || model === "") return null;
+  const dimMatch = /^d=([1-9]\d*)$/.exec(dimField);
+  if (dimMatch === null) return null;
+  if (normField !== "n=0" && normField !== "n=1") return null;
+  return Object.freeze({
+    provider,
+    model,
+    dimension: Number(dimMatch[1]),
+    normalize: normField === "n=1",
+  });
+}
+
 // ---- analyzer metadata -------------------------------------------------
 
 /**

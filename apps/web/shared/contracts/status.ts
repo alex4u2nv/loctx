@@ -29,8 +29,10 @@ export interface StatusPayload {
     readonly indexSizeBytes: number;
     readonly embeddingProvider: string;
     readonly embeddingModel: string;
-    /** True once the embedding model has been initialized successfully. */
+    /** True once the runtime has been built (the model may still be unloaded; see embeddingLoaded). */
     readonly embeddingReady: boolean;
+    /** True only while the embedding model's session is loaded (#588). */
+    readonly embeddingLoaded: boolean;
     readonly retrievalMode: string;
     readonly watcherDebounceMs: number;
     readonly reconciliationIntervalSeconds: number;

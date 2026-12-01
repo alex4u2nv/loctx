@@ -16,6 +16,12 @@ export interface EmbeddingProvider {
    * (FakeEmbeddingProvider) leave it undefined; callers should `?.()` it.
    */
   ensureReady?(): Promise<EmbeddingIdentity>;
+  /** Identity without loading the model, or null when unknown until first load. */
+  knownIdentity?(): EmbeddingIdentity | null;
+  /** Synchronous pre-flight for the load gate (network / trust). */
+  assertLoadable?(): void;
+  /** True while native model resources are held. Absent = always loaded (in-process providers). */
+  isLoaded?(): boolean;
   /**
    * Optional teardown hook. Implementations holding native resources
    * (e.g. ONNX sessions) release them here. Best-effort: callers should

@@ -20,6 +20,8 @@ embedding:
   provider: huggingface-transformers
   model: Xenova/all-MiniLM-L6-v2
   normalize: true
+  # Release the model after this many idle minutes (0 = never unload).
+  idle_unload_minutes: 10
 
 watcher:
   debounce_ms: 500

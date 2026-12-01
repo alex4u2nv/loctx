@@ -33,6 +33,7 @@ export function mountStatus(app: Hono, config: Config, getRuntime: () => Promise
     // from config and mark the embedding as not-ready. Status itself
     // must keep working so the admin UI can render.
     let embeddingReady = false;
+    let embeddingLoaded = false;
     let reconciliation = {
       running: false,
       startedAt: null as string | null,
@@ -59,6 +60,8 @@ export function mountStatus(app: Hono, config: Config, getRuntime: () => Promise
     try {
       const rt = await getRuntime();
       embeddingReady = true;
+      // Providers without isLoaded hold nothing to unload (fake).
+      embeddingLoaded = rt.embeddings.isLoaded?.() ?? true;
       reconciliation = rt.reconciler.status();
       analyzers = rt.enrichments.status();
       maintenance = rt.maintenanceStatus();
@@ -87,6 +90,7 @@ export function mountStatus(app: Hono, config: Config, getRuntime: () => Promise
         embeddingProvider: config.embedding.provider,
         embeddingModel: config.embedding.model,
         embeddingReady,
+        embeddingLoaded,
         retrievalMode: config.retrieval.mode,
         watcherDebounceMs: config.watcher.debounceMs,
         reconciliationIntervalSeconds: config.reconciliation.intervalSeconds,

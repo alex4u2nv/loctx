@@ -160,6 +160,16 @@ describe("loadConfig precedence chain", () => {
     expect(config.sources["maintenance.compactIntervalHours"]).toBe("global");
   });
 
+  it("embedding.idle_unload_minutes defaults to 10 and parses from the global file (#588)", () => {
+    const defaults = loadConfig({ configPath });
+    expect(defaults.embedding.idleUnloadMinutes).toBe(10);
+    expect(defaults.sources["embedding.idleUnloadMinutes"]).toBe("default");
+    writeFileSync(configPath, "embedding:\n  idle_unload_minutes: 0\n", "utf-8");
+    const config = loadConfig({ configPath });
+    expect(config.embedding.idleUnloadMinutes).toBe(0);
+    expect(config.sources["embedding.idleUnloadMinutes"]).toBe("global");
+  });
+
   it("MCP admin tool is off by default and opt-in via mcp.admin_enabled", () => {
     expect(loadConfig({ configPath }).mcp.adminEnabled).toBe(false);
     writeFileSync(configPath, "mcp:\n  admin_enabled: true\n", "utf-8");

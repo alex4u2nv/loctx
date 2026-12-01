@@ -1,6 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type EmbeddingIdentity,
   type FileId,
@@ -1850,5 +1850,46 @@ describe("StateStore usage_stats (value-served accounting)", () => {
 
     // Last connection closed after a truncating checkpoint: no WAL bytes left.
     expect(existsSync(`${dbPath}-wal`) ? statSync(`${dbPath}-wal`).size : 0).toBe(0);
+  });
+});
+
+describe("StateStore.findCollectionIdentity (#588)", () => {
+  const ident = (model: string, dimension: number, normalize = true): EmbeddingIdentity => ({
+    provider: "huggingface-transformers",
+    model,
+    dimension,
+    normalize,
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("returns null on an empty table", () => {
+    const store = new StateStore(join(tmp, "state.db"));
+    expect(store.findCollectionIdentity("huggingface-transformers", "org/m", true)).toBeNull();
+    store.close();
+  });
+
+  it("returns the newest matching row and ignores other models and normalize values", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const store = new StateStore(join(tmp, "state.db"));
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    store.registerCollection("loctx_old", ident("org/m", 256));
+    vi.setSystemTime(new Date("2026-02-01T00:00:00Z"));
+    store.registerCollection("loctx_new", ident("org/m", 512));
+    vi.setSystemTime(new Date("2026-03-01T00:00:00Z"));
+    store.registerCollection("loctx_other", ident("org/other", 128));
+    store.registerCollection("loctx_n0", ident("org/m", 64, false));
+    store.registerCollection("loctx_fake", { ...ident("org/m", 32), provider: "fake" });
+
+    expect(store.findCollectionIdentity("huggingface-transformers", "org/m", true)).toEqual(
+      ident("org/m", 512),
+    );
+    expect(store.findCollectionIdentity("huggingface-transformers", "org/m", false)).toEqual(
+      ident("org/m", 64, false),
+    );
+    expect(store.findCollectionIdentity("huggingface-transformers", "org/none", true)).toBeNull();
+    store.close();
   });
 });

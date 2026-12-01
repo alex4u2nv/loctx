@@ -83,3 +83,16 @@ export function applyHomeAbbrev(path: string, homeDir: string): string {
   if (path.startsWith(`${homeDir}/`)) return `~/${path.slice(homeDir.length + 1)}`;
   return path;
 }
+
+/**
+ * Model state shown next to the embedding model on the status page
+ * (#588). `embeddingReady` is false until the runtime is built;
+ * `embeddingLoaded` is false while the model is idle-unloaded.
+ */
+export function embeddingStateLabel(runtime: {
+  readonly embeddingReady: boolean;
+  readonly embeddingLoaded: boolean;
+}): string {
+  if (!runtime.embeddingReady) return "(starting)";
+  return runtime.embeddingLoaded ? "(loaded)" : "(unloaded; loads on next search or index)";
+}
