@@ -148,6 +148,40 @@ describe("bridge mode against a reachable daemon", () => {
     expect(h.gets()).toBe(0);
   });
 
+  // #592: a bridged scoped call is recorded once, by the daemon's tracker.
+  it("records a bridged scoped call once, in the daemon, never in the stdio process", async () => {
+    const daemonTouches: string[] = [];
+    const localTouches: string[] = [];
+    const tracker = (into: string[]) =>
+      ({
+        touch: (id: string, source: string) => into.push(`${id}:${source}`),
+        onTouch: () => () => undefined,
+      }) as unknown as Runtime["activity"];
+    const indexed = () => [
+      {
+        id: "proj-a",
+        name: "alpha",
+        root: "/ws/alpha",
+        lastIndexedAt: "2026-11-28T00:00:00.000Z",
+        lastReconciledAt: null,
+        active: true,
+      },
+    ];
+    const base = daemonRuntime();
+    const runtime = daemonRuntime({
+      activity: tracker(daemonTouches),
+      state: { ...(base.state as object), listProjects: indexed } as unknown as Runtime["state"],
+    });
+    await harness(runtime);
+    const { backend, buildLocal } = makeBackend(daemonRuntime({ activity: tracker(localTouches) }));
+
+    const result = await backend.callTool("find_literal", { pattern: "TODO", path: "/ws/alpha" });
+    expect(result.isError, text(result)).toBeUndefined();
+    expect(daemonTouches).toEqual(["proj-a:tool"]);
+    expect(localTouches).toEqual([]);
+    expect(buildLocal).not.toHaveBeenCalled();
+  });
+
   // Test 2.
   it("adds the stdio processFaults to workspace_status as the last key, byte for byte with local mode", async () => {
     const runtime = daemonRuntime();

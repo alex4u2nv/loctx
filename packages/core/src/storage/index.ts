@@ -16,7 +16,7 @@ export {
   StateStore,
   type SymbolRefHit,
 } from "./state.js";
-export type { ProjectHealthSnapshot } from "./state-types.js";
+export type { ProjectHealthSnapshot, ProjectRecord } from "./state-types.js";
 export {
   collectionNameFor,
   createVectorStore,

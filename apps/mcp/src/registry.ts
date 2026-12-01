@@ -22,6 +22,7 @@ import {
   findSymbolUsages,
   inventoryProjects,
   isValueTool,
+  noteScopedUse,
   type ProjectId,
   parseFindLiteralToolInput,
   parseFindUsagesToolInput,
@@ -236,7 +237,13 @@ export const tools = {
     // nested package still finds usages in the indexed parent instead
     // of returning an empty list (#276) — identically across the MCP
     // tool, the REST endpoint, and the CLI fallback.
-    const result = findSymbolUsages(runtime.discovery, runtime.state, symbol, path);
+    const result = findSymbolUsages(
+      runtime.discovery,
+      runtime.state,
+      symbol,
+      path,
+      runtime.activity,
+    );
     if (result.kind === "outside-indexed") {
       throw new ToolError(
         `path ${path} is not inside any indexed project; omit path to search every project.`,
@@ -290,6 +297,7 @@ export const tools = {
           `path ${path} is not inside any indexed project; omit path to scan every project.`,
         );
       }
+      noteScopedUse(runtime.activity, scope, "tool");
       projectId = scope.project.id;
     }
 
@@ -334,6 +342,7 @@ export const tools = {
       if (scope.project === null) {
         throw new ToolError(`path ${path} is not inside any indexed project.`);
       }
+      noteScopedUse(runtime.activity, scope, "tool");
       project = scope.project;
     } else {
       const active = runtime.state.listProjects().filter((p) => p.active);
@@ -410,6 +419,7 @@ export const tools = {
           `path ${path} is not inside any indexed project; omit path to search every project.`,
         );
       }
+      noteScopedUse(runtime.activity, scope, "tool");
       projectId = scope.project.id;
       if (scope.relPrefix !== null) relPathPrefix = scope.relPrefix;
     }
@@ -457,6 +467,11 @@ export const tools = {
     const projects = path
       ? [runtime.discovery.resolveProject(path)].filter((p) => p !== null)
       : runtime.discovery.discoverProjects();
+    // Only a refresh aimed at one project is use of it (#592); a
+    // workspace-wide refresh touches nothing.
+    if (path !== undefined) {
+      for (const project of projects) runtime.activity.touch(project.id, "tool");
+    }
 
     const summaries: RefreshOutput["summaries"][number][] = [];
     for (const project of projects) {

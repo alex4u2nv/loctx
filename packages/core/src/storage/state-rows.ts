@@ -3,6 +3,7 @@
  * (#542 split from state.ts). Consumed only by StateStore.
  */
 
+import { isLifecycleState, isPersistedLifecycleOp } from "../lifecycle/types.js";
 import {
   type ProjectId,
   type SymbolRefKind,
@@ -17,10 +18,49 @@ import type {
   McpRequestLogEntry,
   ProjectFileStats,
   ProjectHealthSnapshot,
+  ProjectRecord,
   SymbolRefHit,
 } from "./state-types.js";
 
 // ---- row mappings -------------------------------------------------------
+
+export interface ProjectRecordRow {
+  id: string;
+  name: string;
+  root: string;
+  last_indexed_at: string | null;
+  last_reconciled_at: string | null;
+  active: number;
+  lifecycle: string;
+  lifecycle_changed_at: string | null;
+  lifecycle_pinned: number;
+  last_activity_at: string | null;
+  lifecycle_op: string | null;
+  archive_bytes: number | null;
+  rebuild_pending_at: string | null;
+}
+
+/**
+ * An unknown `lifecycle` (hand-edited DB) maps to `"awake"` and an unknown
+ * `lifecycle_op` to null; the schema_v14 CHECKs make both unreachable.
+ */
+export function projectRecordFromRow(r: ProjectRecordRow): ProjectRecord {
+  return {
+    id: toProjectId(r.id),
+    name: r.name,
+    root: r.root,
+    lastIndexedAt: r.last_indexed_at,
+    lastReconciledAt: r.last_reconciled_at,
+    active: r.active !== 0,
+    lifecycle: isLifecycleState(r.lifecycle) ? r.lifecycle : "awake",
+    lifecycleChangedAt: r.lifecycle_changed_at,
+    pinned: r.lifecycle_pinned !== 0,
+    lastActivityAt: r.last_activity_at,
+    lifecycleOp: isPersistedLifecycleOp(r.lifecycle_op) ? r.lifecycle_op : null,
+    archiveBytes: r.archive_bytes === null ? null : Number(r.archive_bytes),
+    rebuildPendingAt: r.rebuild_pending_at,
+  };
+}
 
 export interface FileStatsRow {
   project_id: string;

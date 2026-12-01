@@ -26,7 +26,7 @@ export function mountFindUsages(
     // unindexed inner package (#276) resolved to the empty inner project
     // and silently returned zero hits — while the same path through the
     // MCP tool scoped to the indexed parent and found them.
-    const result = findSymbolUsages(rt.discovery, rt.state, symbol, scopePath);
+    const result = findSymbolUsages(rt.discovery, rt.state, symbol, scopePath, rt.activity);
     if (result.kind === "outside-indexed") {
       return c.json(
         { error: "path is not inside any indexed project; omit path to search every project" },

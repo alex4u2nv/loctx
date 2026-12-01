@@ -92,3 +92,23 @@ describe("findSymbolUsages (#449)", () => {
     expect(result.projects).toEqual([]);
   });
 });
+
+describe("findSymbolUsages activity (#592)", () => {
+  function recorder() {
+    const touched: Array<[string, string]> = [];
+    return { touched, activity: { touch: (id: string, s: string) => touched.push([id, s]) } };
+  }
+
+  it("a path that resolves to a project touches it once with source tool", () => {
+    const { activity, touched } = recorder();
+    findSymbolUsages(discovery, state as never, "authenticate", "/ws/alpha/src", activity as never);
+    expect(touched).toEqual([[parent.id, "tool"]]);
+  });
+
+  it("no path, or a path outside every project, touches nothing", () => {
+    const { activity, touched } = recorder();
+    findSymbolUsages(discovery, state as never, "authenticate", undefined, activity as never);
+    findSymbolUsages(discovery, state as never, "authenticate", "/elsewhere", activity as never);
+    expect(touched).toEqual([]);
+  });
+});

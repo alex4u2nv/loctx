@@ -11,6 +11,7 @@
  */
 
 import type { WorkspaceDiscovery } from "../discovery.js";
+import { noteScopedUse, type ProjectActivity } from "../lifecycle/activity.js";
 import type { Project } from "../models.js";
 import type { StateStore, SymbolRefHit } from "../storage/state.js";
 import { resolveProjectScope } from "./searcher.js";
@@ -39,6 +40,8 @@ export function findSymbolUsages(
   state: Pick<StateStore, "listProjects" | "findSymbol">,
   symbol: string,
   path?: string,
+  /** Records a resolved `path` as use of its project (#592). */
+  activity?: Pick<ProjectActivity, "touch">,
 ): SymbolUsages {
   const warnings: string[] = [];
   let projects: ReadonlyArray<Project>;
@@ -49,6 +52,7 @@ export function findSymbolUsages(
     if (scope.project === null) {
       return Object.freeze({ kind: "outside-indexed", warnings: Object.freeze(warnings) });
     }
+    noteScopedUse(activity, scope, "tool");
     projects = [scope.project];
   } else {
     projects = discovery.discoverProjects();

@@ -8,6 +8,19 @@ import type { ProjectValue } from "./status.js";
 
 export type WatcherState = "active" | "paused" | "failed";
 
+/** Mirrors core's `LifecycleState` (#592); kept local so the client never imports core. */
+export type LifecycleState = "awake" | "sleeping" | "archived";
+
+/** What the lifecycle system has recorded for a project (#592; #596 extends it). */
+export interface ProjectLifecycleView {
+  readonly state: LifecycleState;
+  readonly pinned: boolean;
+  /** Last recorded use; null until a project created after v14 is first used. */
+  readonly lastActivityAt: string | null;
+  /** When `state` last changed; the migration time for pre-v14 rows. */
+  readonly changedAt: string | null;
+}
+
 /**
  * Derived per-project health combining watcher state with index state.
  *
@@ -109,6 +122,8 @@ export interface ProjectsRow {
    * retrieval query has touched the project.
    */
   readonly value: ProjectValue | null;
+  /** Lifecycle record (#592); null only when no state row exists. */
+  readonly lifecycle: ProjectLifecycleView | null;
 }
 
 export interface AbsorbedMarkerRow {
@@ -151,6 +166,8 @@ export interface InactiveRow {
    * which have nothing on disk.
    */
   readonly indexBytes: number | null;
+  /** Lifecycle record (#592); null for never-recorded (`known: false`) projects. */
+  readonly lifecycle: ProjectLifecycleView | null;
 }
 
 export interface ProjectsPayload {

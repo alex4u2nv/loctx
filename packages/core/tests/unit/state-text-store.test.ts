@@ -259,8 +259,9 @@ describe("schema v12 -> v13 migration (#587)", () => {
     buildV12(dbPath);
     const store = new StateStore(dbPath);
     const db = rawOf(store);
-    expect(SCHEMA_VERSION).toBe(13);
-    expect(userVersion(db)).toBe(13);
+    // The ladder continues past v13 (v14, #592); the store ends at the head.
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(13);
+    expect(userVersion(db)).toBe(SCHEMA_VERSION);
     expect(db.prepare("SELECT chunk_id, document FROM chunk_text ORDER BY chunk_id").all()).toEqual(
       [
         { chunk_id: "c1", document: "the quick fox" },
@@ -311,7 +312,7 @@ describe("schema v12 -> v13 migration (#587)", () => {
     raw.close();
     const store = new StateStore(dbPath);
     const db = rawOf(store);
-    expect(userVersion(db)).toBe(13);
+    expect(userVersion(db)).toBe(SCHEMA_VERSION);
     expect(count(db, "chunk_text")).toBe(2);
     expect(count(db, "chunks_fts")).toBe(2);
     expect(store.searchLexical({ query: "fox" }).map((h) => h.chunkId)).toEqual(["c1"]);
@@ -335,7 +336,7 @@ describe("schema v12 -> v13 migration (#587)", () => {
     // With space back, the same file migrates normally.
     disk.bavail = null;
     const store = new StateStore(dbPath);
-    expect(userVersion(rawOf(store))).toBe(13);
+    expect(userVersion(rawOf(store))).toBe(SCHEMA_VERSION);
     store.close();
   });
 
@@ -344,8 +345,8 @@ describe("schema v12 -> v13 migration (#587)", () => {
     buildV12(dbPath);
     const first = new StateStore(dbPath);
     const second = new StateStore(dbPath);
-    expect(userVersion(rawOf(first))).toBe(13);
-    expect(userVersion(rawOf(second))).toBe(13);
+    expect(userVersion(rawOf(first))).toBe(SCHEMA_VERSION);
+    expect(userVersion(rawOf(second))).toBe(SCHEMA_VERSION);
     expect(second.searchLexical({ query: "dog" }).map((h) => h.chunkId)).toEqual(["c2"]);
     expect(count(rawOf(second), "chunk_text")).toBe(2);
     first.close();

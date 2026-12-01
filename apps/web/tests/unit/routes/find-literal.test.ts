@@ -3,12 +3,18 @@
  * confinement, 404 for an unindexed confined path, and match shaping.
  */
 
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { mountFindLiteral } from "../../../server/api/find-literal.js";
-import { appWith, fakeConfig, fakeRuntime, postJson } from "../helpers/harness.js";
+import {
+  appWith,
+  fakeConfig,
+  fakeRuntime,
+  postJson,
+  recordingActivity,
+} from "../helpers/harness.js";
 
 let root: string;
 beforeEach(() => {
@@ -80,5 +86,39 @@ describe("POST /api/find-literal", () => {
     const payload = body as { matches: unknown[]; fileCount: number };
     expect(payload.matches).toHaveLength(2);
     expect(payload.fileCount).toBe(1); // both matches in the same file
+  });
+});
+
+describe("POST /api/find-literal activity (#592)", () => {
+  it("a path request touches the scoped project with source tool", async () => {
+    const alpha = { id: "p1", name: "alpha", root: realpathSync(join(root, "alpha")) };
+    const { activity, touches } = recordingActivity();
+    const app = appWith(
+      mountFindLiteral,
+      fakeConfig({ workspaceRoots: [root] }),
+      fakeRuntime({ discovery: { resolveProject: () => alpha as never }, activity }),
+    );
+    const { status } = await postJson(app, "/api/find-literal", {
+      pattern: "TODO",
+      path: join(root, "alpha"),
+    });
+    expect(status).toBe(200);
+    expect(touches).toEqual([{ projectId: "p1", source: "tool" }]);
+  });
+
+  it("no path, or a path outside every project, touches nothing", async () => {
+    const { activity, touches } = recordingActivity();
+    const app = appWith(
+      mountFindLiteral,
+      fakeConfig({ workspaceRoots: [root] }),
+      fakeRuntime({ discovery: { resolveProject: () => null }, activity }),
+    );
+    expect((await postJson(app, "/api/find-literal", { pattern: "TODO" })).status).toBe(200);
+    const outside = await postJson(app, "/api/find-literal", {
+      pattern: "TODO",
+      path: join(root, "alpha"),
+    });
+    expect(outside.status).toBe(404);
+    expect(touches).toEqual([]);
   });
 });

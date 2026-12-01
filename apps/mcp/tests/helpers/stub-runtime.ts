@@ -89,6 +89,7 @@ export function stubRuntime(overrides: Partial<Runtime> = {}): Runtime {
     },
     embeddings: {},
     vectors: {},
+    activity: { touch: () => undefined, onTouch: () => () => undefined },
     close: () => undefined,
     ...overrides,
   } as unknown as Runtime;

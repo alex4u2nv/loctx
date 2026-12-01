@@ -21,6 +21,7 @@ import { detectLanguage } from "../chunking/index.js";
 import type { RetrievalConfig } from "../config.js";
 import type { WorkspaceDiscovery } from "../discovery.js";
 import type { EmbeddingProvider } from "../embeddings/index.js";
+import { noteScopedUse, type ProjectActivity } from "../lifecycle/activity.js";
 import type { AnalyzerMetadata, FileId, Project, ProjectId } from "../models.js";
 import type { LexicalMatch, StateStore, VectorMatch, VectorStore } from "../storage/index.js";
 import {
@@ -220,6 +221,8 @@ export class WorkspaceSearcher {
     private readonly discovery: WorkspaceDiscovery,
     private readonly state: StateStore,
     retrieval: RetrievalConfig = DEFAULT_RETRIEVAL_CONFIG,
+    /** Records scoped searches as project use (#592); absent in tests. */
+    private readonly activity?: Pick<ProjectActivity, "touch">,
   ) {
     this.retrieval = retrieval;
   }
@@ -228,6 +231,9 @@ export class WorkspaceSearcher {
     const limit = Math.max(1, request.limit ?? 10);
     const warnings: string[] = [];
     const scope = this.resolveScope(request, warnings);
+    // Scoped (project/subtree) searches are use of that project; a
+    // workspace-wide search is not (#592 R9, R10).
+    noteScopedUse(this.activity, scope, "search");
     const fetchK = limit * OVER_FETCH_FACTOR;
 
     // Each branch is fired only when the active mode includes it. Vector-

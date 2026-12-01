@@ -45,6 +45,7 @@ export function mountFindLiteral(
       if (scoped === null) {
         return c.json({ error: "path is not inside any indexed project" }, 404);
       }
+      rt.activity.touch(scoped.id, "tool");
       opts.projectId = scoped.id;
       if (confined.startsWith(`${scoped.root}/`)) {
         opts.relPathPrefix = confined.slice(scoped.root.length + 1);

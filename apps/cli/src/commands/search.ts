@@ -2,7 +2,12 @@
  * `search` and `find-usages` — the read-side retrieval commands.
  */
 
-import { DaemonHttpError, findSymbolUsages, SearcherError } from "@loctx/core";
+import {
+  createProjectActivity,
+  DaemonHttpError,
+  findSymbolUsages,
+  SearcherError,
+} from "@loctx/core";
 import type { Command } from "commander";
 import { EXIT, errorMessage, fail } from "../lib/context.js";
 import { withDaemonOrLocal } from "../lib/daemon-io.js";
@@ -213,7 +218,15 @@ export function registerSearchCommands(program: Command): void {
         viaLocal: async (runtime) => {
           // Shared resolve-scope → findSymbol sweep (#449): same #276
           // nested-package handling as the MCP tool and the REST endpoint.
-          const result = findSymbolUsages(runtime.discovery, runtime.state, symbol, scopePath);
+          // The state-only runtime has no tracker (#592); a one-shot one
+          // records the scoped lookup with the same monotonic write.
+          const result = findSymbolUsages(
+            runtime.discovery,
+            runtime.state,
+            symbol,
+            scopePath,
+            createProjectActivity(runtime.state),
+          );
           if (result.kind === "outside-indexed") {
             // exitCode + return (not process.exit) so the state store
             // close in withDaemonOrLocal's finally still runs (CLI-7).
