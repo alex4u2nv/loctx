@@ -138,10 +138,30 @@ function prepareFixture(): void {
     "utf-8",
   );
 
-  // Index both fixtures before the daemon boots so the search page has
+  // Third project, "napper" (#596): the lifecycle spec sleeps, wakes,
+  // archives and restores it. One file, worded so no other spec's query
+  // matches it; other specs select rows by name and never see it.
+  const napper = join(FIXTURE_ROOT, "napper");
+  mkdirSync(join(napper, "src"), { recursive: true });
+  mkdirSync(join(napper, ".git"), { recursive: true });
+  writeFileSync(join(napper, ".git", "HEAD"), "ref: refs/heads/main\n", "utf-8");
+  writeFileSync(
+    join(napper, "src", "hammock.ts"),
+    [
+      "// Hammock scheduler. Swings gently between siesta intervals.",
+      "",
+      "export function swingHammock(minutes: number) {",
+      "  return { siesta: minutes, swaying: true };",
+      "}",
+    ].join("\n"),
+    "utf-8",
+  );
+
+  // Index the fixtures before the daemon boots so the search page has
   // data, then deactivate "stale" through the CLI's no-daemon path.
   runCli("index", project);
   runCli("index", stale);
+  runCli("index", napper);
   runCli("deactivate", stale);
 }
 

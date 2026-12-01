@@ -29,6 +29,16 @@ import {
 } from "../lib/format";
 import { useFetch } from "../lib/use-fetch";
 import { useOpRunner } from "../lib/use-op-runner";
+import {
+  ArchivedShare,
+  confirmArchive,
+  type LifecycleHandlers,
+  LifecyclePolicyLine,
+  LifecycleSuggestions,
+  type LifecycleTarget,
+  lifecycleMenuItems,
+  PinMark,
+} from "./projects-lifecycle";
 
 type AnyRow = ProjectsRow | OrphanRow;
 
@@ -161,6 +171,45 @@ export function ProjectsPage() {
       connect: (root: string, name: string): void => setConnectTarget({ root, name }),
     };
   }, [reload, surfaceError]);
+  // Lifecycle transitions (#596). wake / archive / restore reply 202; the
+  // reload then shows the op badge and the poll below follows it.
+  const lifecycleHandlers = useMemo((): LifecycleHandlers => {
+    const run = async (label: string, fn: () => Promise<unknown>): Promise<void> => {
+      try {
+        await fn();
+        reload();
+      } catch (err) {
+        surfaceError(label, err);
+      }
+    };
+    return {
+      sleep: (t: LifecycleTarget) => run(`sleep ${t.name}`, () => api.sleepProject(t.root)),
+      wake: (t: LifecycleTarget) => run(`wake ${t.name}`, () => api.wakeProject(t.root)),
+      archive: async (t: LifecycleTarget) => {
+        if (!(await confirmArchive(t))) return;
+        await run(`archive ${t.name}`, () => api.archiveProject(t.root));
+      },
+      restore: (t: LifecycleTarget) => run(`restore ${t.name}`, () => api.restoreProject(t.root)),
+      pin: (t: LifecycleTarget, pinned: boolean) =>
+        run(`${pinned ? "pin" : "unpin"} ${t.name}`, () => api.pinProject(t.root, pinned)),
+    };
+  }, [reload, surfaceError]);
+  // Follow in-flight lifecycle ops: reload every 2 s while any row has
+  // one, skipped while the tab is hidden (same guard as the status poll).
+  const lifecycleBusy = useMemo(
+    () =>
+      [...(fetched.data?.active ?? []), ...(fetched.data?.inactive ?? [])].some(
+        (r) => r.lifecycle !== null && r.lifecycle.op !== null,
+      ),
+    [fetched.data],
+  );
+  useEffect(() => {
+    if (!lifecycleBusy) return;
+    const id = setInterval(() => {
+      if (!document.hidden) reload();
+    }, 2000);
+    return () => clearInterval(id);
+  }, [lifecycleBusy, reload]);
   const activeActions = useMemo(
     () => ({
       pause: handlers.pause,
@@ -168,8 +217,9 @@ export function ProjectsPage() {
       rebuild: handlers.rebuild,
       deactivate: handlers.deactivate,
       connect: handlers.connect,
+      lifecycle: lifecycleHandlers,
     }),
-    [handlers],
+    [handlers, lifecycleHandlers],
   );
   const orphanActions = useMemo(() => ({ purge: handlers.purge }), [handlers]);
   // Recomputed only when the projects payload changes, not on every
@@ -232,6 +282,7 @@ export function ProjectsPage() {
                 under <code>{rootHeader}</code>
               </p>
             ) : null}
+            <LifecyclePolicyLine summary={data.lifecycle} />
             {ops.message ? (
               <Banner tone="warn" soft>
                 {ops.message}
@@ -239,6 +290,11 @@ export function ProjectsPage() {
             ) : null}
 
             {analyzers !== null ? <AnalyzerActivity queue={analyzers} /> : null}
+            <LifecycleSuggestions
+              summary={data.lifecycle}
+              rows={[...data.active, ...data.inactive]}
+              handlers={lifecycleHandlers}
+            />
 
             <div className="card-stack">
               <div className="card">
@@ -278,6 +334,7 @@ export function ProjectsPage() {
                     indexSizeBytes={data.indexSizeBytes}
                     onActivate={handlers.activate}
                     onPurge={handlers.purge}
+                    lifecycle={lifecycleHandlers}
                     busy={ops.busy}
                     purgingRoots={purgingRoots}
                   />
@@ -370,6 +427,8 @@ interface RowActions {
   readonly purge?: (root: string, name: string) => Promise<void>;
   readonly deactivate?: (root: string, name: string) => Promise<void>;
   readonly connect?: (root: string, name: string) => void;
+  /** Lifecycle transitions (#596); active rows only (orphans are outside the roots). */
+  readonly lifecycle?: LifecycleHandlers;
 }
 
 // memo (#457): the page re-renders on every status-poll tick (3-8s) for
@@ -413,6 +472,7 @@ const ProjectsTable = memo(function ProjectsTable({
           <>
             <div title={`${row.id} · ${row.root}`}>
               <strong>{row.name}</strong>
+              <PinMark lifecycle={row.lifecycle} />
               <span className="dim">{row.marker !== null ? ` [${row.marker}]` : ""}</span>
               {row.absorbedMarkers.length > 0 ? (
                 <AbsorbedMarkersPill markers={row.absorbedMarkers} />
@@ -448,7 +508,11 @@ const ProjectsTable = memo(function ProjectsTable({
             {row.chunks} chunks
             {row.errors > 0 ? <span className="err"> · {row.errors} errors</span> : null}
           </div>
-          <IndexShare bytes={row.indexBytes} totalBytes={indexSizeBytes} />
+          {row.lifecycle?.state === "archived" ? (
+            <ArchivedShare lifecycle={row.lifecycle} />
+          ) : (
+            <IndexShare bytes={row.indexBytes} totalBytes={indexSizeBytes} />
+          )}
         </>
       ),
     },
@@ -564,6 +628,11 @@ function IndexStatusCell({ row }: { row: AnyRow }) {
       <div title={isReconciling ? "in-flight reconcile" : (row.lastReconciled ?? "")}>
         {reconcileLabel}
       </div>
+      {row.lifecycle?.lastActivityAt != null ? (
+        <div title={row.lifecycle.lastActivityAt}>
+          used {relativeTime(row.lifecycle.lastActivityAt)}
+        </div>
+      ) : null}
     </>
   );
 }
@@ -629,6 +698,11 @@ const HEALTH_META: Record<ProjectHealth, HealthMeta> = {
   reconciling: { icon: "refresh", cls: "dot-busy", label: "reconciling", animate: true },
   failed: { icon: "err", cls: "dot-bad", label: "failed" },
   orphaned: { icon: "err", cls: "dot-bad", label: "orphaned" },
+  sleeping: { icon: "sleep", cls: "dot-idle", label: "sleeping" },
+  archived: { icon: "archive", cls: "dot-idle", label: "archived" },
+  waking: { icon: "play", cls: "dot-busy", label: "waking", animate: true },
+  archiving: { icon: "archive", cls: "dot-busy", label: "archiving", animate: true },
+  restoring: { icon: "restore", cls: "dot-busy", label: "restoring", animate: true },
 };
 
 const HEALTH_FALLBACK: HealthMeta = { icon: "warn", cls: "dot-warn", label: "unknown" };
@@ -675,6 +749,7 @@ function RowActionButtons({
       disabled: isBusy,
       onSelect: () => void actions.rebuild?.(row.root, row.name),
     });
+  if (actions.lifecycle) items.push(...lifecycleMenuItems(row, actions.lifecycle, isBusy));
   if (actions.connect)
     items.push({
       label: "connect editor",
@@ -751,6 +826,7 @@ const InactiveTable = memo(function InactiveTable({
   indexSizeBytes,
   onActivate,
   onPurge,
+  lifecycle,
   busy,
   purgingRoots,
 }: {
@@ -760,6 +836,7 @@ const InactiveTable = memo(function InactiveTable({
   indexSizeBytes: number;
   onActivate: (root: string, name: string) => Promise<void>;
   onPurge: (root: string, name: string) => Promise<void>;
+  lifecycle: LifecycleHandlers;
   busy: string | null;
   purgingRoots: ReadonlySet<string>;
 }) {
@@ -776,6 +853,7 @@ const InactiveTable = memo(function InactiveTable({
             <>
               <div title={`${row.id} · ${row.root}`}>
                 <strong>{row.name}</strong>
+                <PinMark lifecycle={row.lifecycle} />
               </div>
               <div className="dim" style={{ fontSize: "0.85em" }}>
                 {compressPath(row.root, homeDir, commonRoot)}
@@ -797,7 +875,12 @@ const InactiveTable = memo(function InactiveTable({
           header: "state",
           dim: true,
           cell: (row) =>
-            row.known ? (
+            row.lifecycle?.state === "archived" ? (
+              <>
+                deactivated
+                <ArchivedShare lifecycle={row.lifecycle} />
+              </>
+            ) : row.known ? (
               <>
                 deactivated · data retained
                 {row.indexBytes !== null ? (
@@ -816,6 +899,7 @@ const InactiveTable = memo(function InactiveTable({
               row={row}
               onActivate={onActivate}
               onPurge={onPurge}
+              lifecycle={lifecycle}
               disabled={isBusy}
               isPurging={purgingRoots.has(row.root)}
             />
@@ -837,17 +921,20 @@ function InactiveRowActions({
   row,
   onActivate,
   onPurge,
+  lifecycle,
   disabled,
   isPurging,
 }: {
   row: InactiveRow;
   onActivate: (root: string, name: string) => Promise<void>;
   onPurge: (root: string, name: string) => Promise<void>;
+  lifecycle: LifecycleHandlers;
   disabled: boolean;
   isPurging: boolean;
 }) {
-  const items: OverflowItem[] =
-    row.known && !isPurging
+  const items: OverflowItem[] = [
+    ...lifecycleMenuItems(row, lifecycle, disabled || isPurging),
+    ...(row.known && !isPurging
       ? [
           {
             label: "purge",
@@ -855,9 +942,10 @@ function InactiveRowActions({
             danger: true,
             disabled,
             onSelect: () => void onPurge(row.root, row.name),
-          },
+          } satisfies OverflowItem,
         ]
-      : [];
+      : []),
+  ];
   return (
     <span className="row-actions">
       <IconButton

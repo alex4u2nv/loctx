@@ -2,7 +2,13 @@
  * Stdout formatting helpers shared by the search and config commands.
  */
 
-import type { Config, SearchResult } from "@loctx/core";
+import {
+  type Config,
+  type LifecycleNotice,
+  lifecycleNoticeText,
+  type NoticeContext,
+  type SearchResult,
+} from "@loctx/core";
 
 /**
  * The subset of the core searcher's {@link SearchResult} the CLI
@@ -40,15 +46,25 @@ export function indent(text: string): string {
     .join("\n");
 }
 
-export function printSearchResponse(payload: {
-  readonly resolvedScope: {
-    readonly mode: string;
-    readonly project: { readonly id: string; readonly name: string } | null;
-    readonly relPrefix: string | null;
-  };
-  readonly results: ReadonlyArray<SearchResultRow>;
-  readonly warnings: ReadonlyArray<string>;
-}): void {
+export function printSearchResponse(
+  payload: {
+    readonly resolvedScope: {
+      readonly mode: string;
+      readonly project: { readonly id: string; readonly name: string } | null;
+      readonly relPrefix: string | null;
+    };
+    readonly results: ReadonlyArray<SearchResultRow>;
+    readonly warnings: ReadonlyArray<string>;
+    /** Sleeping / archived projects the search touched (#593); absent from older daemons. */
+    readonly lifecycle?: ReadonlyArray<LifecycleNotice>;
+  },
+  notices: (notice: LifecycleNotice) => NoticeContext = () => ({ daemon: true }),
+): void {
+  // #596: via the daemon, the same sentences the web UI renders; from a
+  // local runtime, the no-daemon wording (nothing wakes the project).
+  for (const notice of payload.lifecycle ?? []) {
+    console.error(`# lifecycle: ${lifecycleNoticeText(notice, notices(notice))}`);
+  }
   const scopeLabel = [
     payload.resolvedScope.mode,
     payload.resolvedScope.project ? `(${payload.resolvedScope.project.name})` : "",

@@ -21,8 +21,8 @@ import type {
   ConfigSectionSchemaWire,
   ConfigSourceKind,
 } from "@shared/contracts";
-import { useMemo, useState } from "react";
-import { Link } from "react-router-dom";
+import { useEffect, useMemo, useState } from "react";
+import { Link, useLocation } from "react-router-dom";
 import { AdminTabs } from "../components/admin-tabs";
 import { AsyncBoundary } from "../components/async-boundary";
 import { Banner } from "../components/banner";
@@ -85,6 +85,15 @@ export function ConfigPage() {
   // pointer/keyboard is on. Null until first hover; the panel then defaults
   // to the first field so it's never empty.
   const [activeKey, setActiveKey] = useState<string | null>(null);
+  // Deep links such as /projects' `/config#cfg-lifecycle` (#596): the
+  // sections render after the fetch, so the browser's own anchor jump
+  // finds nothing. Scroll once the target exists.
+  const { hash } = useLocation();
+  const loaded = data !== null;
+  useEffect(() => {
+    if (!loaded || hash === "") return;
+    document.getElementById(decodeURIComponent(hash.slice(1)))?.scrollIntoView({ block: "start" });
+  }, [loaded, hash]);
 
   return (
     <AsyncBoundary state={{ data, error, loading, reload }}>

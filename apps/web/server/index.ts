@@ -119,7 +119,10 @@ export function createWebApp(opts: CreateWebAppOptions): Hono {
     return lazyRuntime;
   };
 
-  mountApi(app, opts.config, getRuntime, opts.watcherRegistry, opts.onConfigWrite, opts.lifecycle);
+  mountApi(app, opts.config, getRuntime, opts.watcherRegistry, opts.onConfigWrite, {
+    ...(opts.lifecycle !== undefined ? { lifecycle: opts.lifecycle } : {}),
+    ...(opts.lifecycleScheduler !== undefined ? { scheduler: opts.lifecycleScheduler } : {}),
+  });
   mountMcp(app, getRuntime, opts.onConfigWrite);
 
   // OAuth discovery probes — Claude Code's MCP HTTP client (and others

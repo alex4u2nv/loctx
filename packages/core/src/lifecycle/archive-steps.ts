@@ -141,6 +141,34 @@ export class ArchiveSteps {
     return rec;
   }
 
+  /** R11 for archive, as A0 runs it: the estimate of the project's payload (#596 preflight). */
+  checkArchiveHeadroom(rec: ProjectRecord): void {
+    const { state, identity } = this.deps;
+    this.assertHeadroom(
+      state.archive.estimateArchiveBytes(rec.id, identity.dimension),
+      "archive",
+      rec.name,
+    );
+  }
+
+  /**
+   * R11 for restore, as R0 runs it (#596 preflight). An archive that is
+   * missing, unreadable or incompatible takes a fallback, which needs no
+   * headroom, so only a usable manifest is checked.
+   */
+  checkRestoreHeadroom(rec: ProjectRecord): void {
+    const path = archivePathsFor(this.deps.paths, rec.id).archive;
+    if (!existsSync(path)) return;
+    let manifest: ArchiveManifest;
+    try {
+      manifest = readArchiveManifest(path);
+    } catch {
+      return;
+    }
+    if (incompatibility(manifest, rec.id, this.deps.identity) !== null) return;
+    this.assertHeadroom(manifest.payloadBytes, "restore", rec.name);
+  }
+
   /** R11: refuse unless `2 × bytes + 256 MiB` is free in the data dir. */
   private assertHeadroom(bytes: number, verb: LifecycleVerb, name: string): void {
     const required = 2 * bytes + DISK_RESERVE_BYTES;

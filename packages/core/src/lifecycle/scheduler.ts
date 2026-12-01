@@ -115,11 +115,10 @@ function changedOnDisk(rec: ProjectRecord, mtimeMs: (path: string) => number | n
  * left out (R5).
  */
 export function buildPlanInput(
-  deps: Pick<
-    SchedulerDeps,
-    "lifecycle" | "state" | "discovery" | "reconciler" | "policy" | "paths"
-  > &
-    Partial<Measure>,
+  deps: Pick<SchedulerDeps, "state" | "discovery" | "reconciler" | "policy" | "paths"> & {
+    /** Only `inflight` is read; `loctx lifecycle` without a daemon passes none (#596). */
+    readonly lifecycle: Pick<ProjectLifecycle, "inflight">;
+  } & Partial<Measure>,
   now: Date,
 ): LifecyclePlanInput {
   const { state } = deps;

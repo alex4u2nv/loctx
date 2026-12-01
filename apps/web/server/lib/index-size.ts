@@ -7,11 +7,20 @@
  * Shared by /api/status (total only) and /api/projects (per row).
  */
 
-import { type Config, indexSizeBytes as indexSizeBytesForPaths } from "@loctx/core";
+import {
+  archiveSizeBytes as archiveSizeBytesForPaths,
+  type Config,
+  indexSizeBytes as indexSizeBytesForPaths,
+} from "@loctx/core";
 
 export { attributeIndexBytes, pathSizeBytes } from "@loctx/core";
 
 /** On-disk index size: vector store plus the SQLite state DB and its sidecars. */
 export function indexSizeBytes(config: Config): number {
   return indexSizeBytesForPaths(config.paths);
+}
+
+/** Bytes held by project archives (#596); measured apart from the index. */
+export function archiveSizeBytes(config: Config): number {
+  return archiveSizeBytesForPaths(config.paths);
 }

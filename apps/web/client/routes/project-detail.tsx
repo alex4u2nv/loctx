@@ -23,6 +23,7 @@ import { AsyncError, AsyncLoading, AsyncNoData } from "../components/async-bound
 import { Banner } from "../components/banner";
 import { BarChart, type BarRow } from "../components/bar-chart";
 import { type Column, DataTable } from "../components/data-table";
+import { LifecycleNotices } from "../components/lifecycle-notices";
 import { LiteralResults } from "../components/literal-results";
 import { useLiveRefreshEvent } from "../components/live-refresh";
 import { QueryForm } from "../components/query-form";
@@ -387,6 +388,7 @@ function SearchResults({ response }: { response: SearchPayload }) {
           {w}
         </Banner>
       ))}
+      <LifecycleNotices notices={response.lifecycle} />
       {hits.length === 0 ? (
         <p className="pullquote">
           No matches in this project. Try a broader query or use the global{" "}

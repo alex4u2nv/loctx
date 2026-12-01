@@ -2,6 +2,8 @@
  * status contracts (split from the 687-line contracts.ts, #542).
  */
 
+import type { LifecycleSummary } from "./projects.js";
+
 export interface StatusPayload {
   readonly daemon:
     | {
@@ -96,6 +98,11 @@ export interface StatusPayload {
    * with "≈". Zeroed until the first retrieval query lands.
    */
   readonly value: ValueMetrics;
+  /**
+   * Lifecycle policy plus the number of current suggestions (#596);
+   * null when the daemon has no lifecycle service.
+   */
+  readonly lifecycle: (LifecycleSummary & { readonly suggestions: number }) | null;
 }
 
 /**

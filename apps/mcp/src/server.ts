@@ -18,6 +18,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { ToolBackend } from "./backend.js";
 import { ProcessFaultTracker } from "./process-faults.js";
+import { withWakeForwarder } from "./wake-forwarder.js";
 
 export type {
   RefreshInput,
@@ -88,7 +89,10 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const backend = new ToolBackend({
     config,
-    buildLocal: () => buildRuntime(config),
+    // Local fallback only (#596 R13): a bridged call runs in the daemon,
+    // whose own activity tracker wakes the project, so the forwarder is
+    // installed on the local runtime and never fires for bridged calls.
+    buildLocal: withWakeForwarder(() => buildRuntime(config)),
     faults: () => faults.snapshot(),
     bridgeEnabled: process.env["LOCTX_MCP_BRIDGE"] !== "0",
     clientInfo: { name: "loctx-mcp-bridge", version: SERVER_INFO.version },

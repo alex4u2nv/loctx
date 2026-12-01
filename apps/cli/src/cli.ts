@@ -11,6 +11,7 @@ import { registerAgentCommands } from "./commands/agent.js";
 import { registerConfigCommands, registerResetCommands } from "./commands/config.js";
 import { registerDaemonCommands } from "./commands/daemon.js";
 import { registerIndexingCommands } from "./commands/indexing.js";
+import { registerProjectLifecycle } from "./commands/lifecycle.js";
 import { registerModelCommands } from "./commands/model.js";
 import { registerProjectActivation, registerProjectMaintenance } from "./commands/project.js";
 import { registerQualityCommands } from "./commands/quality.js";
@@ -42,6 +43,7 @@ registerQualityCommands(program); // quality report, quality baseline
 registerDaemonCommands(program); // start, stop, restart
 registerToolsCommands(program); // update, install-tools, watch
 registerProjectMaintenance(program); // pause, resume, rebuild, purge
+registerProjectLifecycle(program); // sleep, wake, archive, restore, pin, unpin, lifecycle
 registerAgentCommands(program); // init, setup-agent
 registerConfigCommands(program); // config
 registerModelCommands(program); // model

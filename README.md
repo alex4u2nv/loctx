@@ -182,6 +182,21 @@ resources:
   on_battery: defer   # defer: background upkeep waits for mains; normal: run as on mains
 ```
 
+### Project lifecycle
+
+Idle projects can sleep (no watcher or background work, still searchable) and then be archived (the index compressed to one file, restored without re-embedding). In the default `suggest` mode nothing moves on its own: `/projects` and `loctx lifecycle` list what the policy would do, with one apply button per suggestion. A scoped search or tool call wakes a sleeping project and restores an archived one in the background.
+
+```bash
+loctx lifecycle [--json]          # state, pin, idle days, archive size, suggestion per project
+loctx sleep [path]                # no daemon needed (state only)
+loctx wake [path] [--no-wait]     # an archived project is restored (needs the daemon)
+loctx archive [path] [--no-wait]  # needs the daemon; undo with `loctx restore`
+loctx restore [path] [--no-wait]  # needs the daemon
+loctx pin [path] / loctx unpin [path]   # pinned projects are never slept or archived automatically
+```
+
+`wake`, `archive` and `restore` wait for the result and print it (`demo: archived → awake, 0 files re-embedded (1.4s)`). Ctrl-C, or `--timeout <seconds>` (default 1800) running out, stops waiting; the daemon finishes on its own and `loctx lifecycle` shows the outcome. Without a daemon, `loctx search` notices say a sleeping or archived project is not being refreshed and give the command that does it. The same transitions are in each `/projects` row's ⋮ menu (archive asks first). Settings live on the Config page (`/config#cfg-lifecycle`). HTTP: `POST /api/projects/{sleep,wake,archive,restore,pin}` with `{ path }` (`pin` also takes `pinned`), `GET /api/lifecycle`, `POST /api/lifecycle/plan`. `wake`, `archive` and `restore` check their preconditions and answer `202` once accepted; errors are `{ error, detail }` with 404 (`not_found`), 409 (`not_activated`, `wrong_state`, `busy`, `pinned`), 507 (`insufficient_disk`) or 503 (`unavailable`).
+
 `loctx config show` prints the effective merged config with the source of each leaf. Storage paths resolve via [`env-paths`](https://github.com/sindresorhus/env-paths); see [docs/PRIVACY.md](docs/PRIVACY.md) for the table and uninstall procedure.
 
 ## Security model

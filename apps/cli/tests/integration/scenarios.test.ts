@@ -16,8 +16,8 @@
  * Requires the workspace to have been built first (`npm run build`).
  */
 
-import { type SpawnSyncReturns, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { type ChildProcess, type SpawnSyncReturns, spawn, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -229,6 +229,188 @@ describe("loctx CLI: hermetic full-flow scenario", () => {
     const all = `${swap.stderr}${swap.stdout}`;
     expect(all).toMatch(/reset.*index|CollectionIdentityMismatch|reindex/i);
   });
+});
+
+/** `loctx lifecycle --json`, parsed. */
+function lifecycleJson(): {
+  policy: { mode: string };
+  projects: Array<{ name: string; state: string; pinned: boolean; op: string | null }>;
+} {
+  const r = runCli(["lifecycle", "--json"]);
+  expect(r.status).toBe(0);
+  return JSON.parse(r.stdout);
+}
+
+/** workspace_roots on the tmp workspace, so discovery sees `demo` (and nothing of the host's). */
+function writeRootsConfig(extra = ""): void {
+  writeFileSync(
+    join(ctx.cfg, "config.yaml"),
+    `workspace_roots:\n  - ${realpathSync(ctx.workspace)}\n${extra}`,
+    "utf-8",
+  );
+}
+
+describe("loctx CLI: lifecycle verbs without a daemon (#596)", () => {
+  beforeEach(() => writeRootsConfig());
+
+  it("sleep then wake flip the state; pin and unpin flip the pin; archive needs a daemon", () => {
+    expect(runCli(["index", ctx.project]).status).toBe(0);
+
+    const slept = runCli(["sleep", ctx.project]);
+    expect(slept.status).toBe(0);
+    expect(slept.stderr).toContain("demo: awake → sleeping (no daemon; state only)");
+    expect(slept.stderr).toContain("`loctx wake");
+    expect(lifecycleJson().projects).toEqual([
+      expect.objectContaining({ name: "demo", state: "sleeping", pinned: false }),
+    ]);
+    // Sleeping twice is a conflict.
+    expect(runCli(["sleep", ctx.project]).status).toBe(2);
+
+    // No daemon: the search notice must not promise a wake.
+    const searched = runCli(["search", "authentication", "--path", ctx.project]);
+    expect(searched.status).toBe(0);
+    expect(searched.stderr).toMatch(
+      /# lifecycle: demo is asleep; results come from the index as of \d{4}-\d{2}-\d{2}\. It is refreshed when the daemon runs, or with `loctx wake \/.*demo`\./,
+    );
+    expect(searched.stderr).not.toContain("waking it now");
+    expect(lifecycleJson().projects[0]?.state).toBe("sleeping");
+
+    const woke = runCli(["wake", ctx.project]);
+    expect(woke.status).toBe(0);
+    expect(woke.stderr).toContain("demo: sleeping → awake (no daemon; state only)");
+    expect(lifecycleJson().projects[0]?.state).toBe("awake");
+
+    expect(runCli(["pin", ctx.project]).status).toBe(0);
+    expect(lifecycleJson().projects[0]?.pinned).toBe(true);
+    const unpinned = runCli(["unpin", ctx.project]);
+    expect(unpinned.status).toBe(0);
+    expect(unpinned.stderr).toContain("demo: unpinned");
+    expect(lifecycleJson().projects[0]?.pinned).toBe(false);
+
+    // --timeout takes a positive number of seconds.
+    for (const bad of ["0", "-5", "soon"]) {
+      const r = runCli(["archive", ctx.project, "--timeout", bad]);
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("expected a positive number of seconds");
+    }
+
+    for (const verb of ["archive", "restore"]) {
+      const r = runCli([verb, ctx.project]);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(`${verb} needs a running daemon (\`loctx start\`)`);
+    }
+  });
+
+  it("lifecycle prints the table and the policy line", () => {
+    expect(runCli(["index", ctx.project]).status).toBe(0);
+    const r = runCli(["lifecycle"]);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toMatch(/^project\s+state\s+pin\s+idle\s+archive\s+suggestion/);
+    expect(r.stdout).toMatch(/demo\s+awake/);
+    expect(r.stdout).toContain(
+      "policy: suggest · sleep after 7 d · archive after 30 d · budget off",
+    );
+    expect(lifecycleJson().policy.mode).toBe("suggest");
+  });
+});
+
+describe("loctx CLI: lifecycle verbs against a daemon (#596)", () => {
+  let daemon: ChildProcess | null = null;
+
+  afterEach(async () => {
+    const child = daemon;
+    daemon = null;
+    if (child === null || child.exitCode !== null) return;
+    await new Promise<void>((resolveExit) => {
+      child.once("exit", () => resolveExit());
+      child.kill("SIGTERM");
+      setTimeout(() => {
+        if (child.exitCode === null) child.kill("SIGKILL");
+      }, 8_000);
+    });
+  }, 30_000);
+
+  async function startDaemon(): Promise<void> {
+    const port = 34000 + Math.floor(Math.random() * 1000);
+    writeRootsConfig(`daemon:\n  port: ${port}\n  hostname: localhost\n`);
+    daemon = spawn(process.execPath, [CLI_PATH, "start", "--no-watch"], {
+      cwd: ctx.workspace,
+      env: {
+        ...process.env,
+        LOCTX_DATA_DIR: ctx.data,
+        LOCTX_CONFIG_DIR: ctx.cfg,
+        LOCTX_EMBEDDING_PROVIDER: "fake",
+      },
+      stdio: "ignore",
+    });
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      try {
+        if ((await fetch(`http://localhost:${port}/api/status`)).ok) return;
+      } catch {
+        // not up yet
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    throw new Error("daemon did not come up");
+  }
+
+  it("archive then restore print both transitions; a second archive exits 2; --no-wait returns on accept", async () => {
+    expect(runCli(["index", ctx.project]).status).toBe(0);
+    await startDaemon();
+
+    const archived = runCli(["archive", ctx.project, "--timeout", "600"]);
+    expect(archived.status).toBe(0);
+    expect(archived.stderr).toMatch(
+      /\[loctx archive\] demo: awake → archived, \d+(\.\d+)? (B|KB|MB) archive \(\d+\.\ds\)\./,
+    );
+    // Says what happened and how to undo it.
+    expect(archived.stderr).toContain("undo with `loctx restore");
+
+    const again = runCli(["archive", ctx.project]);
+    expect(again.status).toBe(2);
+    expect(again.stderr).toContain("already archived (wrong_state)");
+
+    const restored = runCli(["restore", ctx.project]);
+    expect(restored.status).toBe(0);
+    expect(restored.stderr).toMatch(
+      /\[loctx restore\] demo: archived → awake, 0 files re-embedded \(\d+\.\ds\)/,
+    );
+
+    const noWait = runCli(["archive", ctx.project, "--no-wait"]);
+    expect(noWait.status).toBe(0);
+    expect(noWait.stderr).toContain("demo: archive accepted; the daemon runs it in the background");
+    expect(noWait.stderr).not.toContain("→");
+    // It still completes in the daemon.
+    const deadline = Date.now() + 15_000;
+    while (lifecycleJson().projects[0]?.state !== "archived" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    expect(lifecycleJson().projects[0]).toMatchObject({ state: "archived", op: null });
+
+    // wake of an archived project restores it and waits.
+    const woke = runCli(["wake", ctx.project]);
+    expect(woke.status).toBe(0);
+    expect(woke.stderr).toContain("demo is archived; restoring it.");
+    expect(woke.stderr).toContain("demo: archived → awake, 0 files re-embedded");
+
+    const slept = runCli(["sleep", ctx.project]);
+    expect(slept.status).toBe(0);
+    expect(slept.stderr).toMatch(/demo: awake → sleeping \(\d+\.\ds\)\./);
+    const json = lifecycleJson();
+    expect(json.policy.mode).toBe("suggest");
+    expect(json.projects[0]).toMatchObject({ name: "demo", state: "sleeping" });
+
+    // A scoped search prints the notice, and the daemon wakes the project.
+    const searched = runCli(["search", "authentication", "--path", ctx.project]);
+    expect(searched.status).toBe(0);
+    expect(searched.stderr).toContain("# lifecycle: demo is asleep; waking it now.");
+    const awakeBy = Date.now() + 15_000;
+    while (lifecycleJson().projects[0]?.state !== "awake" && Date.now() < awakeBy) {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    expect(lifecycleJson().projects[0]?.state).toBe("awake");
+  }, 90_000);
 });
 
 describe.skipIf(process.env["LOCTX_E2E_NETWORK"] !== "1")(

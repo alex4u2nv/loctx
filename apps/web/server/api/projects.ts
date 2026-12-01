@@ -4,6 +4,7 @@ import {
   type Config,
   detachProjectWatcher,
   inventoryProjects,
+  type LifecycleScheduler,
   makeProject,
   type Project,
   type ProjectId,
@@ -19,6 +20,7 @@ import type { Hono } from "hono";
 import type {
   CodeHealthSummary,
   InactiveRow,
+  LifecycleOpView,
   OrphanRow,
   ProjectDetailPayload,
   ProjectHealth,
@@ -31,7 +33,13 @@ import type {
 } from "../../shared/contracts.js";
 import { confinedPath } from "../lib/confined-path.js";
 import { jsonBody } from "../lib/http-errors.js";
-import { attributeIndexBytes, indexSizeBytes } from "../lib/index-size.js";
+import { archiveSizeBytes, attributeIndexBytes, indexSizeBytes } from "../lib/index-size.js";
+import {
+  formatBytes,
+  lifecycleRowContext,
+  lifecycleSummary,
+  makePlanRefresher,
+} from "../lib/lifecycle-views.js";
 import type { RebuildJob, RebuildTracker } from "../lib/rebuild-tracker.js";
 
 export function mountProjects(
@@ -42,7 +50,12 @@ export function mountProjects(
   rebuildTracker: RebuildTracker,
   /** The daemon's lifecycle service (#593); absent in bare test harnesses. */
   lifecycle?: ProjectLifecycle,
+  /** The daemon's lifecycle scheduler (#595): per-row suggestions from `lastPlan()`. */
+  scheduler?: LifecycleScheduler,
 ): void {
+  // Suggestions need a plan; the daemon's first tick is two minutes
+  // after boot, so the first /api/projects read previews one (#596).
+  const plans = makePlanRefresher(scheduler, config);
   /**
    * Per-project AbortControllers for the background `indexProject` pass
    * we kick off on activate, so deactivate can abort the in-flight pass
@@ -116,8 +129,12 @@ export function mountProjects(
       // this endpoint previously loaded every file row per project to
       // derive these three scalars (#455).
       const fileStats = state.fileStatsByProject();
-      // Lifecycle record per project (#592), from one listProjects() call.
-      const lifecycleOf = lifecycleLookup(state.listProjects());
+      // Lifecycle record per project (#592), from one listProjects() call,
+      // plus in-flight ops, archive info and suggestions (#596).
+      plans.ifMissing();
+      const records = new Map<string, ProjectRecord>(state.listProjects().map((r) => [r.id, r]));
+      const lifecycleCtx = lifecycleRowContext(lifecycle, scheduler);
+      const lifecycleOf = (id: string) => lifecycleCtx.view(records.get(id));
       const rebuilds = rebuildTracker.snapshot();
       // Persisted rebuild intent (survives daemon restart). Lets the
       // UI render "resuming rebuild…" on rows whose rebuild was
@@ -172,8 +189,10 @@ export function mountProjects(
                 total: reconcileSnap.currentProjectTotal,
               }
             : null;
+        const lifecycleView = lifecycleOf(project.id);
         const { health, healthHint } = computeHealth({
           isOrphaned,
+          lifecycle: lifecycleView,
           watcherState,
           files: filesCount,
           errors,
@@ -206,7 +225,7 @@ export function mountProjects(
           absorbedMarkers,
           reconciling,
           value: valueByProject.get(project.id) ?? null,
-          lifecycle: lifecycleOf(project.id),
+          lifecycle: lifecycleView,
         };
       };
 
@@ -250,6 +269,8 @@ export function mountProjects(
         ]),
         homeDir: homedir(),
         indexSizeBytes: totalIndexBytes,
+        archiveSizeBytes: archiveSizeBytes(config),
+        lifecycle: lifecycleSummary(config, scheduler?.lastPlan() ?? null),
       };
       return c.json(payload);
     }
@@ -306,6 +327,9 @@ export function mountProjects(
         toRebuildProgress(rebuild ?? undefined),
         pendingMap.get(project.id) ?? null,
       );
+      const detailLifecycle = lifecycleRowContext(lifecycle, scheduler).view(
+        state.getProjectRecord(project.id),
+      );
       const detailReconciling =
         detailReconcileSnap?.running && detailReconcileSnap.currentProjectId === project.id
           ? {
@@ -315,6 +339,7 @@ export function mountProjects(
           : null;
       const { health, healthHint } = computeHealth({
         isOrphaned: isOrphan,
+        lifecycle: detailLifecycle,
         watcherState,
         files: fileStats.files,
         errors,
@@ -371,7 +396,7 @@ export function mountProjects(
               }
             : null,
         value: detailValue,
-        lifecycle: toLifecycleView(state.getProjectRecord(project.id)),
+        lifecycle: detailLifecycle,
       };
       const stats = projectStats(state, project.id);
       const payload: ProjectDetailPayload = { project: row, stats };
@@ -428,10 +453,13 @@ export function mountProjects(
             `[activate] ${sleeping ? "wake" : "restore"} failed for ${project.name}: ${err instanceof Error ? err.message : String(err)}`,
           ),
         );
+        // R6 (#596): an archived project restores instead of starting an
+        // index pass; the wake of a sleeping one runs its own catch-up.
         return c.json({
           ok: true,
           project: { id: project.id, name: project.name, root: project.root },
-          queuedForIndex: true,
+          queuedForIndex: sleeping,
+          ...(sleeping ? {} : { restoring: true }),
         });
       }
       if (sleeping) rt.state.setProjectLifecycle(project.id, "awake", new Date());
@@ -564,6 +592,8 @@ export function mountProjects(
  */
 function computeHealth(input: {
   isOrphaned: boolean;
+  /** Lifecycle state and in-flight op (#596); null without a state row. */
+  lifecycle?: Pick<ProjectLifecycleView, "state" | "op" | "changedAt" | "archive"> | null;
   watcherState: WatcherState | null;
   files: number;
   errors: number;
@@ -580,6 +610,8 @@ function computeHealth(input: {
         "no longer under workspace_roots — purge to remove, or restore the path to make active",
     };
   }
+  const lifecycleHealth = lifecycleHealthOf(input.lifecycle ?? null);
+  if (lifecycleHealth !== null) return lifecycleHealth;
   if (input.watcherState === "failed") {
     return {
       health: "failed",
@@ -775,23 +807,50 @@ function extensionOf(relPath: string): string {
   return relPath.slice(lastDot);
 }
 
-/** The `lifecycle` field of a projects row (#592); null without a state row. */
-function toLifecycleView(record: ProjectRecord | null | undefined): ProjectLifecycleView | null {
-  if (record === null || record === undefined) return null;
-  return {
-    state: record.lifecycle,
-    pinned: record.pinned,
-    lastActivityAt: record.lastActivityAt,
-    changedAt: record.lifecycleChangedAt,
-  };
-}
+const OP_HEALTH: Readonly<Record<LifecycleOpView, { health: ProjectHealth; hint: string }>> =
+  Object.freeze({
+    waking: { health: "waking", hint: "waking: attaching the watcher and catching up on edits" },
+    archiving: {
+      health: "archiving",
+      hint: "archiving: compressing the index to one file; searches skip it until done",
+    },
+    restoring: {
+      health: "restoring",
+      hint: "restoring: loading the archive back without re-embedding unchanged files",
+    },
+  });
 
-/** One Map over a single listProjects() result, so rows cost no extra queries. */
-function lifecycleLookup(
-  records: ReadonlyArray<ProjectRecord>,
-): (id: string) => ProjectLifecycleView | null {
-  const byId = new Map<string, ProjectRecord>(records.map((r) => [r.id, r]));
-  return (id) => toLifecycleView(byId.get(id));
+/**
+ * #596: an in-flight op beats archived beats sleeping; all three beat
+ * the watcher state, so a sleeping project (no watcher) never reads
+ * `ready`. Null for an awake, idle project.
+ */
+function lifecycleHealthOf(
+  view: Pick<ProjectLifecycleView, "state" | "op" | "changedAt" | "archive"> | null,
+): { health: ProjectHealth; healthHint: string } | null {
+  if (view === null) return null;
+  if (view.op !== null) {
+    const meta = OP_HEALTH[view.op];
+    return { health: meta.health, healthHint: meta.hint };
+  }
+  if (view.state === "archived") {
+    const size = view.archive !== null ? ` (${formatBytes(view.archive.bytes)})` : "";
+    return {
+      health: "archived",
+      healthHint:
+        view.archive !== null && !view.archive.restorable
+          ? `archived${size}; a scoped query or restore re-indexes from disk (embedding model changed).`
+          : `archived${size}; a scoped query or restore brings it back without re-embedding.`,
+    };
+  }
+  if (view.state === "sleeping") {
+    const since = view.changedAt !== null ? ` since ${view.changedAt.slice(0, 10)}` : "";
+    return {
+      health: "sleeping",
+      healthHint: `asleep${since}; no watcher or periodic work. A scoped query or wake brings it back.`,
+    };
+  }
+  return null;
 }
 
 /** Newest-first snapshots → the compact row summary; null when never scored. */

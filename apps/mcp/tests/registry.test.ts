@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Runtime, SearchResponse } from "@loctx/core";
+import type { ProjectId, Runtime, SearchResponse } from "@loctx/core";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -37,6 +37,7 @@ function stubRuntime(overrides: Partial<Runtime> = {}): Runtime {
       embedding: { provider: "fake", model: "hash", normalize: true },
       watcher: { debounceMs: 300 },
       daemon: { port: 3000, hostname: "localhost" },
+      lifecycle: { mode: "suggest", sleepAfterDays: 7, archiveAfterDays: 30, diskBudgetMb: 0 },
       analyzers: {
         backgroundEnabled: true,
         duplicates: { enabled: true },
@@ -554,6 +555,64 @@ describe("tools.status", () => {
     const runtime = stubRuntime();
     const out = await tools.status(runtime, { include_indexed_counts: true });
     expect(out.indexedFileCounts).toEqual({ "proj-a": 3, "proj-b": 1 });
+  });
+
+  it("carries lifecycle per active entry and the workspace lifecycleMode (#596 R12)", async () => {
+    const base = stubRuntime();
+    const records = [
+      {
+        id: "proj-a",
+        name: "alpha",
+        root: "/ws/alpha",
+        lastIndexedAt: null,
+        lastReconciledAt: null,
+        active: true,
+        lifecycle: "archived",
+        lifecycleOp: null,
+        lifecycleChangedAt: "2026-11-20T08:00:00.000Z",
+        pinned: true,
+        lastActivityAt: "2026-11-01T08:00:00.000Z",
+        archiveBytes: 4096,
+        rebuildPendingAt: null,
+      },
+      {
+        id: "proj-b",
+        name: "beta",
+        root: "/ws/beta",
+        lastIndexedAt: null,
+        lastReconciledAt: null,
+        active: true,
+        lifecycle: "sleeping",
+        lifecycleOp: null,
+        lifecycleChangedAt: "2026-11-21T08:00:00.000Z",
+        pinned: false,
+        lastActivityAt: null,
+        archiveBytes: 99,
+        rebuildPendingAt: null,
+      },
+    ];
+    const runtime = stubRuntime({
+      state: {
+        ...(base.state as object),
+        listProjects: () => records,
+      } as unknown as Runtime["state"],
+    });
+    const out = await tools.status(runtime, {});
+    expect(out.lifecycleMode).toBe("suggest");
+    const byId = new Map(out.projects.map((p) => [p.id, p.lifecycle]));
+    expect(byId.get("proj-a" as ProjectId)).toEqual({
+      state: "archived",
+      op: null,
+      pinned: true,
+      lastActivityAt: "2026-11-01T08:00:00.000Z",
+      changedAt: "2026-11-20T08:00:00.000Z",
+      archiveBytes: 4096,
+    });
+    // archiveBytes only for an archived project.
+    expect(byId.get("proj-b" as ProjectId)).toMatchObject({
+      state: "sleeping",
+      archiveBytes: null,
+    });
   });
 
   it("surfaces exclusion rules so agents know what's NOT covered (#371)", async () => {

@@ -60,6 +60,7 @@ import type {
   IndexHealth,
   LiteralMatchHit,
   ProjectStatusEntry,
+  ProjectStatusLifecycle,
   QualityReportOutput,
   RefreshOutput,
   RefreshOutputWithHealth,
@@ -156,6 +157,22 @@ export const tools = {
     const includeCounts = v.getBool(data, "include_indexed_counts") ?? false;
 
     const inventory = inventoryProjects(runtime.discovery, runtime.state);
+    // One listProjects() read for every entry's lifecycle (#596).
+    const records = new Map(runtime.state.listProjects().map((r) => [r.id, r]));
+    const lifecycleOf = (id: ProjectId): { lifecycle?: ProjectStatusLifecycle } => {
+      const rec = records.get(id);
+      if (rec === undefined) return {};
+      return {
+        lifecycle: Object.freeze({
+          state: rec.lifecycle,
+          op: rec.lifecycleOp,
+          pinned: rec.pinned,
+          lastActivityAt: rec.lastActivityAt,
+          changedAt: rec.lifecycleChangedAt,
+          archiveBytes: rec.lifecycle === "archived" ? rec.archiveBytes : null,
+        }),
+      };
+    };
     const entries: ProjectStatusEntry[] = [
       ...inventory.active.map(
         (a): ProjectStatusEntry => ({
@@ -167,6 +184,7 @@ export const tools = {
           lastReconciledAt: a.lastReconciledAt,
           marker: a.marker,
           markerKind: a.markerKind,
+          ...lifecycleOf(a.project.id),
         }),
       ),
       ...inventory.inactive.map(
@@ -179,6 +197,7 @@ export const tools = {
           lastReconciledAt: null,
           marker: i.marker,
           markerKind: i.markerKind,
+          ...(i.known ? lifecycleOf(i.project.id) : {}),
         }),
       ),
       ...inventory.orphaned.map(
@@ -202,6 +221,7 @@ export const tools = {
       projects: entries,
       indexHealth,
       value: summarizeUsage(runtime.state.readUsageStats()).workspace,
+      lifecycleMode: runtime.config.lifecycle.mode,
       exclusions: Object.freeze({
         // Sets aren't JSON-serializable on the wire; emit as a sorted
         // array so the response stays stable across runs.

@@ -4,6 +4,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { AsyncError } from "../components/async-boundary";
 import { Banner } from "../components/banner";
 import { CodeBlock } from "../components/code-block";
+import { LifecycleNotices } from "../components/lifecycle-notices";
 import {
   PROJECT_PATHS_DATALIST_ID,
   ProjectPathsDatalist,
@@ -171,6 +172,7 @@ function Results({ response }: { response: SearchPayload }) {
           {w}
         </Banner>
       ))}
+      <LifecycleNotices notices={response.lifecycle} />
     </>
   );
   if (response.results.length === 0) {
