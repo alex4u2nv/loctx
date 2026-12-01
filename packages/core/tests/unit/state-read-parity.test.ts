@@ -181,15 +181,26 @@ afterEach(() => {
 /** Plain-object projection so frozen arrays and branded ids compare as data. */
 const plain = (v: unknown): unknown => JSON.parse(JSON.stringify(v));
 
+/**
+ * {@link plain} with every BM25 `rank` rounded to 12 decimals. The score
+ * is floating point and its last bit differs between platforms (macOS
+ * arm64 and Linux x64), so both sides of a lexical comparison go through
+ * this; every other field still compares exactly.
+ */
+const ranked = (v: unknown): unknown =>
+  JSON.parse(JSON.stringify(v), (key, value) =>
+    key === "rank" && typeof value === "number" ? Number(value.toFixed(12)) : value,
+  );
+
 describe("read-path parity across the #587 storage change", () => {
   it("searchLexical: all, project and subtree scopes", () => {
-    expect(plain(store.searchLexical({ query: "needle" }))).toEqual(EXPECTED_LEXICAL_ALL);
-    expect(plain(store.searchLexical({ query: "needle", projectId: ALPHA }))).toEqual(
-      EXPECTED_LEXICAL_PROJECT,
+    expect(ranked(store.searchLexical({ query: "needle" }))).toEqual(ranked(EXPECTED_LEXICAL_ALL));
+    expect(ranked(store.searchLexical({ query: "needle", projectId: ALPHA }))).toEqual(
+      ranked(EXPECTED_LEXICAL_PROJECT),
     );
     expect(
-      plain(store.searchLexical({ query: "needle", projectId: ALPHA, relPathPrefix: "src/" })),
-    ).toEqual(EXPECTED_LEXICAL_SUBTREE);
+      ranked(store.searchLexical({ query: "needle", projectId: ALPHA, relPathPrefix: "src/" })),
+    ).toEqual(ranked(EXPECTED_LEXICAL_SUBTREE));
   });
 
   it("findLiteralMatches: all, project and subtree scopes", () => {
