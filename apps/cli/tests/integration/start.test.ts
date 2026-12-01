@@ -10,9 +10,10 @@
  */
 
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { makeProject, StateStore } from "@loctx/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const CLI_PATH = resolve(__dirname, "..", "..", "dist", "cli.js");
@@ -220,6 +221,174 @@ describe("loctx start on battery with on_battery=defer (#590)", () => {
     // The startup backfill's tasks are held in the queue, logged once.
     expect(stderr.match(/deferring startup analyzer backfill/g) ?? [], dump).toHaveLength(1);
   }, 15_000);
+});
+
+// ---- #593: lifecycle-aware boot and the live reconcile list ---------------
+
+interface Daemon {
+  readonly dir: string;
+  readonly port: number;
+  readonly stderr: () => string;
+  readonly stop: () => Promise<void>;
+}
+
+/** An isolated tmp workspace with one `.git` project per name. */
+function makeWorkspace(prefix: string, names: ReadonlyArray<string>): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  for (const name of names) {
+    mkdirSync(join(dir, name, ".git"), { recursive: true });
+    writeFileSync(join(dir, name, "main.py"), `def ${name}():\n    return '${name}'\n`, "utf-8");
+  }
+  return dir;
+}
+
+function daemonEnv(dir: string): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    LOCTX_EMBEDDING_PROVIDER: "fake",
+    LOCTX_DATA_DIR: join(dir, "data"),
+    LOCTX_CONFIG_DIR: join(dir, "config"),
+    TRANSFORMERS_VERBOSITY: "error",
+  };
+}
+
+async function startDaemon(
+  dir: string,
+  args: ReadonlyArray<string>,
+  yaml: string,
+): Promise<Daemon> {
+  const daemonPort = 35000 + Math.floor(Math.random() * 1000);
+  mkdirSync(join(dir, "config"), { recursive: true });
+  writeFileSync(
+    join(dir, "config", "config.yaml"),
+    `daemon:\n  port: ${daemonPort}\n  hostname: localhost\n${yaml}`,
+    "utf-8",
+  );
+  const proc = spawn(process.execPath, [CLI_PATH, "start", ...args], {
+    cwd: dir,
+    env: daemonEnv(dir),
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let err = "";
+  proc.stderr?.on("data", (chunk: Buffer) => {
+    err += chunk.toString();
+  });
+  const stop = async (): Promise<void> => {
+    if (proc.exitCode === null) {
+      await new Promise<void>((done) => {
+        proc.once("exit", () => done());
+        proc.kill("SIGTERM");
+        setTimeout(() => {
+          if (proc.exitCode === null) proc.kill("SIGKILL");
+        }, 8_000);
+      });
+    }
+    rmSync(dir, { recursive: true, force: true });
+  };
+  try {
+    await waitForReady(daemonPort, 30_000);
+  } catch (e) {
+    console.error(`--- daemon stderr ---\n${err.slice(-4000)}`);
+    await stop();
+    throw e;
+  }
+  return { dir, port: daemonPort, stderr: () => err, stop };
+}
+
+async function waitForLog(d: Daemon, pattern: RegExp, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && !pattern.test(d.stderr())) await sleep(100);
+  expect(d.stderr(), `--- stderr ---\n${d.stderr().slice(-4000)}`).toMatch(pattern);
+}
+
+describe("loctx start with a project sleeping before boot (#593 R8, R9)", () => {
+  let daemon: Daemon | undefined;
+  let sleepyId: string;
+  let awakeId: string;
+
+  beforeAll(async () => {
+    const dir = makeWorkspace("loctx-e2e-sleepy-", ["awake", "sleepy"]);
+    for (const name of ["awake", "sleepy"]) {
+      execFileSync(process.execPath, [CLI_PATH, "activate", join(dir, name)], {
+        cwd: dir,
+        env: daemonEnv(dir),
+        stdio: "ignore",
+      });
+    }
+    awakeId = makeProject(join(dir, "awake")).id;
+    sleepyId = makeProject(join(dir, "sleepy")).id;
+    const state = new StateStore(join(dir, "data", "state.sqlite3"));
+    try {
+      expect(
+        state.setProjectLifecycle(makeProject(join(dir, "sleepy")).id, "sleeping", new Date()),
+      ).toBe(true);
+    } finally {
+      state.close();
+    }
+    // Watchers on: the sleeping project must get no registry entry.
+    daemon = await startDaemon(
+      dir,
+      [],
+      "reconciliation:\n  run_on_start: true\n  interval_seconds: 0\n",
+    );
+  }, 60_000);
+
+  afterAll(async () => {
+    await daemon?.stop();
+  }, 30_000);
+
+  it("attaches no watcher for it and leaves it out of the startup reconcile", async () => {
+    const d = daemon as Daemon;
+    await waitForLog(d, /startup complete/);
+    expect(d.stderr()).toMatch(/startup starting \(1 project\(s\)/);
+    const res = await fetch(`http://localhost:${d.port}/api/watchers`);
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(text).toContain(awakeId);
+    expect(text).not.toContain(sleepyId);
+  });
+});
+
+describe("loctx start follows activations after boot (#593 R9, R10)", () => {
+  let daemon: Daemon | undefined;
+
+  beforeAll(async () => {
+    // Nothing activated: the daemon boots with zero active projects.
+    const dir = makeWorkspace("loctx-e2e-late-", ["first", "second"]);
+    daemon = await startDaemon(
+      dir,
+      ["--no-watch"],
+      "reconciliation:\n  run_on_start: true\n  interval_seconds: 1\n",
+    );
+  }, 60_000);
+
+  afterAll(async () => {
+    await daemon?.stop();
+  }, 30_000);
+
+  async function activate(name: string): Promise<void> {
+    const d = daemon as Daemon;
+    const res = await fetch(`http://localhost:${d.port}/api/projects/activate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: join(d.dir, name) }),
+    });
+    expect(res.status).toBe(200);
+  }
+
+  it("a daemon booted with zero active projects runs a periodic pass once one is activated", async () => {
+    const d = daemon as Daemon;
+    await sleep(1_500);
+    expect(d.stderr()).not.toMatch(/reconcile [0-9a-f]+\] (startup|periodic) starting/);
+    await activate("first");
+    await waitForLog(d, /periodic starting \(1 project\(s\)/);
+  }, 20_000);
+
+  it("a project activated through the API after boot appears in the next periodic pass", async () => {
+    const d = daemon as Daemon;
+    await activate("second");
+    await waitForLog(d, /periodic starting \(2 project\(s\)/);
+  }, 20_000);
 });
 
 async function waitForReady(p: number, timeoutMs: number): Promise<void> {

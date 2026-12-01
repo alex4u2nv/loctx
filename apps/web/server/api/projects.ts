@@ -1,16 +1,18 @@
 import { homedir } from "node:os";
 import {
+  attachProjectWatcher,
   type Config,
+  detachProjectWatcher,
   inventoryProjects,
   makeProject,
   type Project,
   type ProjectId,
+  type ProjectLifecycle,
   type ProjectRecord,
   type Runtime,
   StateStore,
   summarizeUsage,
   type WatcherRegistry,
-  WatcherService,
   WorkspaceDiscovery,
 } from "@loctx/core";
 import type { Hono } from "hono";
@@ -38,6 +40,8 @@ export function mountProjects(
   watcherRegistry: WatcherRegistry | undefined,
   getRuntime: () => Promise<Runtime>,
   rebuildTracker: RebuildTracker,
+  /** The daemon's lifecycle service (#593); absent in bare test harnesses. */
+  lifecycle?: ProjectLifecycle,
 ): void {
   /**
    * Per-project AbortControllers for the background `indexProject` pass
@@ -397,13 +401,40 @@ export function mountProjects(
     try {
       const rt = await getRuntime();
       rt.state.upsertProjectWithActive(project, true);
+
+      // A sleeping project (#593) wakes instead: the wake attaches its
+      // watcher and runs the catch-up reconcile, so the separate attach
+      // and initial index pass below would only duplicate that work. The
+      // wake starts before the touch so it carries reason "user" (the
+      // touch's wake-on-use then joins it). Without a lifecycle service
+      // (bare test harness) the row is set awake and activation
+      // continues as before.
+      const sleeping = rt.state.getProjectRecord(project.id)?.lifecycle === "sleeping";
+      const waking =
+        sleeping && lifecycle !== undefined ? lifecycle.wake(project.id, { reason: "user" }) : null;
       rt.activity.touch(project.id, "user");
+      if (waking !== null) {
+        void waking.catch((err: unknown) =>
+          console.error(
+            `[activate] wake failed for ${project.name}: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+        );
+        return c.json({
+          ok: true,
+          project: { id: project.id, name: project.name, root: project.root },
+          queuedForIndex: true,
+        });
+      }
+      if (sleeping) rt.state.setProjectLifecycle(project.id, "awake", new Date());
 
       // Attach a watcher live so the newly-active project gets indexed
       // incrementally without a daemon restart. Idempotent — if a watcher
       // already exists (re-activate after deactivate), we leave it alone.
       if (watcherRegistry !== undefined && watcherRegistry.get(project.id as ProjectId) === null) {
-        await attachWatcher(project, rt, config, watcherRegistry);
+        await attachProjectWatcher(project, rt.indexer, watcherRegistry, {
+          debounceMs: config.watcher.debounceMs,
+          onActivity: (id) => rt.activity.touch(id, "watch"),
+        });
       }
 
       // Kick off an initial index pass in the background. For a real-world
@@ -493,7 +524,7 @@ export function mountProjects(
     // the request can't hang on a stuck unsubscribe.
     if (watcherRegistry !== undefined) {
       try {
-        await detachWatcher(project.id as ProjectId, watcherRegistry);
+        await detachProjectWatcher(project.id as ProjectId, watcherRegistry);
       } catch (err) {
         const message = (err as Error).message;
         console.error(`[deactivate] failed to stop watcher for ${project.name}: ${message}`);
@@ -514,41 +545,6 @@ export function mountProjects(
       project: { id: project.id, name: project.name, root: project.root },
     });
   });
-}
-
-async function attachWatcher(
-  project: Project,
-  rt: Runtime,
-  config: Config,
-  registry: WatcherRegistry,
-): Promise<void> {
-  const w = new WatcherService(project, rt.indexer, {
-    debounceMs: config.watcher.debounceMs,
-    onEvent: (event, relPath) => {
-      console.error(`[loctx watch] ${event}\t${project.name}/${relPath}`);
-      // An accepted file event is use of the project (#592).
-      rt.activity.touch(project.id, "watch");
-    },
-    onError: (event, relPath, err) => {
-      console.error(`[watcher] ${event} ${relPath}: ${err.message}`);
-      registry.markFailed(project.id, err.message);
-    },
-  });
-  await w.start();
-  registry.register({
-    projectId: project.id,
-    projectName: project.name,
-    projectRoot: project.root,
-    watcher: w,
-    startedAt: new Date().toISOString(),
-  });
-}
-
-async function detachWatcher(projectId: ProjectId, registry: WatcherRegistry): Promise<void> {
-  const entry = registry.get(projectId);
-  if (entry === null) return;
-  await entry.watcher.stop();
-  registry.unregister(projectId);
 }
 
 /**

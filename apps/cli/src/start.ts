@@ -16,25 +16,30 @@ import { dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   acquireDaemonLock,
+  attachProjectWatcher,
   buildRuntime,
   type Config,
   checkNofile,
   type DaemonLock,
   DaemonLockHeldError,
+  detachProjectWatcher,
   findLegacyProjectConfig,
   inspectDaemonLockfile,
   inventoryProjects,
   loadConfig,
   looksLikeFdExhaustion,
+  NO_WATCHERS,
   nofileBumpHint,
   POWER_RECHECK_MS,
   type Project,
+  ProjectLifecycle,
   type Runtime,
   readPackageVersion,
+  registryWatcherPort,
   stopActiveDaemon,
   summarizeLegacyProjectConfig,
   WatcherRegistry,
-  WatcherService,
+  type WatcherService,
 } from "@loctx/core";
 import { errorMessage } from "./lib/context.js";
 
@@ -124,6 +129,10 @@ export async function start(bootConfig: Config, options: StartOptions): Promise<
   // in the admin UI with an Activate affordance.
   const inventory = inventoryProjects(runtime.discovery, runtime.state);
   const activeProjects: Project[] = inventory.active.map((a) => a.project);
+  // Sleeping projects (#593) stay opted in but get no watcher at boot.
+  const awakeAtBoot: Project[] = inventory.active
+    .filter((a) => a.lifecycle === "awake")
+    .map((a) => a.project);
 
   healLastIndexedAt(runtime, inventory.active);
 
@@ -143,16 +152,39 @@ export async function start(bootConfig: Config, options: StartOptions): Promise<
     );
   }
 
-  if (options.enableWatch) warnIfNofileLow(activeProjects.length);
+  if (options.enableWatch) warnIfNofileLow(awakeAtBoot.length);
 
   // Only build a registry when the watcher is actually running. The web
   // server uses `registry === undefined` to short-circuit pause/resume
   // with a clear 409 instead of a misleading 404.
   const watcherRegistry = options.enableWatch ? new WatcherRegistry() : undefined;
-  const watchers =
-    options.enableWatch && watcherRegistry !== undefined
-      ? await startWatchers(runtime, activeProjects, config, watcherRegistry)
-      : [];
+
+  // The daemon's one lifecycle service (#593). The watcher registry
+  // reaches core only through this port; --no-watch gets the no-op one.
+  const lifecycle = new ProjectLifecycle({
+    state: runtime.state,
+    vectors: runtime.vectors,
+    reconciler: runtime.reconciler,
+    identity: runtime.embeddings.identity,
+    paths: config.paths,
+    watchers:
+      watcherRegistry !== undefined
+        ? registryWatcherPort(watcherRegistry, runtime.indexer, {
+            debounceMs: () => config.watcher.debounceMs,
+            onActivity: (id) => runtime.activity.touch(id, "watch"),
+          })
+        : NO_WATCHERS,
+    backfillAnalyzers: runtime.backfillAnalyzers,
+  });
+  // Crash recovery runs before any watcher starts.
+  await lifecycle.recover();
+  // Wake-on-use: a scoped search or tool call on a sleeping project
+  // starts a wake in the background.
+  runtime.activity.onTouch((id, source) => lifecycle.noteUse(id, source));
+
+  if (watcherRegistry !== undefined) {
+    await startWatchers(runtime, awakeAtBoot, config, watcherRegistry);
+  }
 
   // Bring HTTP up BEFORE scheduling boot reconciliation. Reconciliation
   // failures during the very first pass (#198) should not knock the
@@ -160,11 +192,14 @@ export async function start(bootConfig: Config, options: StartOptions): Promise<
   // them. The reconciler still runs in the background once scheduled —
   // it doesn't block startup — but it now waits for HTTP to be live.
   const httpStop = options.enableWeb
-    ? await startWeb(config, options, runtime, watcherRegistry, reloadConfig)
+    ? await startWeb(config, options, runtime, watcherRegistry, lifecycle, reloadConfig)
     : async () => {
         /* no-op */
       };
-  const reconciliationStop = startReconciliation(runtime, activeProjects, config);
+  // The project list is read when each pass starts (#593 R9): projects
+  // activated, deactivated, slept or woken after boot are followed
+  // without a restart.
+  const reconciliationStop = startReconciliation(runtime, () => awakeOptedIn(runtime), config);
   const maintenanceStop = startMaintenance(runtime, config);
 
   // Catch-up backfill for analyzers that were enabled while the index was
@@ -188,7 +223,9 @@ export async function start(bootConfig: Config, options: StartOptions): Promise<
     options.enableWeb
       ? `[loctx start] MCP endpoint: http://${config.daemon.hostname}:${config.daemon.port}/mcp`
       : null,
-    options.enableWatch ? `[loctx start] watcher running on ${watchers.length} project(s)` : null,
+    watcherRegistry !== undefined
+      ? `[loctx start] watcher running on ${watcherRegistry.list().filter((w) => w.state === "active").length} project(s)`
+      : null,
   ]
     .filter((line): line is string => line !== null)
     .join("\n");
@@ -222,15 +259,13 @@ export async function start(bootConfig: Config, options: StartOptions): Promise<
     }
 
     // 2. Tear watcher subscriptions down so no new index events fire
-    //    while HTTP is being drained. Each stop() has its own internal
-    //    5s timeout (see WatcherService.stop), but we cap the *batch*
-    //    too so a buggy iteration can't hold us forever.
+    //    while HTTP is being drained. Every registered entry, including
+    //    watchers attached after boot by activate or wake (#593 R13).
+    //    Each stop() has its own internal 5s timeout (see
+    //    WatcherService.stop), but we cap the *batch* too so a buggy
+    //    iteration can't hold us forever.
     if (watcherRegistry !== undefined) {
-      await raceShutdownStep(
-        "watcher stop",
-        Promise.all(watchers.map((w) => w.stop().catch(() => undefined))),
-        10_000,
-      );
+      await raceShutdownStep("watcher stop", stopAllWatchers(watcherRegistry), 10_000);
     }
 
     // 3. Drain HTTP. The Hono node-server's close() waits for in-flight
@@ -298,39 +333,61 @@ function makeRescheduler(): Rescheduler {
 
 // ---- reconciliation ----------------------------------------------------
 
-function startReconciliation(
-  runtime: Runtime,
-  projects: ReadonlyArray<Project>,
-  config: Config,
+/**
+ * Opted-in, awake, discovered projects (#593 R9): what a reconcile pass
+ * walks. Same membership and order as `inventoryProjects(...).active`
+ * filtered to awake, without its absorbed-marker walk. Discovery is
+ * TTL-cached (#443), so a pass pays at most one filesystem walk.
+ */
+export function awakeOptedIn(runtime: Pick<Runtime, "discovery" | "state">): Project[] {
+  const awake = new Set(
+    runtime.state
+      .listProjects()
+      .filter((r) => r.active && r.lifecycle === "awake")
+      .map((r) => r.id),
+  );
+  return runtime.discovery.discoverProjects().filter((p) => awake.has(p.id));
+}
+
+/**
+ * The daemon's reconcile loop: a startup pass (when `run_on_start`), then
+ * a periodic pass every `interval_seconds`. Exported for the loop's unit
+ * tests; the daemon is its only caller.
+ *
+ * `projects` is called when each pass starts (#593 R9), so the loop
+ * follows activation and lifecycle changes without a restart, and it
+ * runs even when nothing is active at boot (R10). An empty list skips
+ * the pass and reschedules.
+ */
+export function startReconciliation(
+  runtime: Pick<Runtime, "reconciler" | "state" | "backgroundGate">,
+  projects: () => ReadonlyArray<Project>,
+  config: Pick<Config, "reconciliation">,
 ): () => void {
   const { runOnStart, intervalSeconds } = config.reconciliation;
   if (!runOnStart && intervalSeconds <= 0) return () => undefined;
-  if (projects.length === 0) return () => undefined;
 
-  // Priority reorder: any project with a persisted rebuild_pending_at
-  // marker (left behind by /api/rebuild or `loctx rebuild` that didn't
-  // run to completion) goes to the front of the queue. The reconciler's
-  // content-sha guard makes resumption cheap — files already indexed
-  // are skipped, only the unfinished tail gets embedded. After a
-  // successful reconcile we clear the marker so subsequent passes don't
-  // re-prioritise the same project forever.
+  // Priority reorder, per pass: any project with a persisted
+  // rebuild_pending_at marker (left behind by /api/rebuild or `loctx
+  // rebuild` that didn't run to completion) goes to the front of the
+  // queue. The reconciler's content-sha guard makes resumption cheap —
+  // files already indexed are skipped, only the unfinished tail gets
+  // embedded. Each project's marker clears when its reconcile succeeds
+  // (Reconciler.reconcileProject), so later passes stop re-prioritising
+  // it.
   // Set<ProjectId> by inference — no brand-stripping `as string`
   // (2026-08-06 audit "also noted"); Project.id is the same brand.
-  const pending = new Set(runtime.state.listProjectsWithRebuildPending().map((p) => p.id));
-  const orderedProjects: Project[] =
-    pending.size === 0
-      ? projects.slice()
-      : [
-          ...projects.filter((p) => pending.has(p.id)),
-          ...projects.filter((p) => !pending.has(p.id)),
-        ];
-  if (pending.size > 0) {
-    const names = orderedProjects
-      .filter((p) => pending.has(p.id))
-      .map((p) => p.name)
-      .join(", ");
-    console.error(`[loctx reconcile] resuming rebuild for: ${names}`);
-  }
+  const orderForPass = (list: ReadonlyArray<Project>): Project[] => {
+    const pending = new Set(runtime.state.listProjectsWithRebuildPending().map((p) => p.id));
+    if (pending.size === 0) return list.slice();
+    const first = list.filter((p) => pending.has(p.id));
+    if (first.length > 0) {
+      console.error(
+        `[loctx reconcile] resuming rebuild for: ${first.map((p) => p.name).join(", ")}`,
+      );
+    }
+    return [...first, ...list.filter((p) => !pending.has(p.id))];
+  };
 
   // Exponential backoff on repeated failures so we don't hammer LanceDB
   // (or whatever else is broken) every interval. Caps at 1h; resets to
@@ -382,7 +439,15 @@ function startReconciliation(
     });
   };
 
-  const run = (label: string): void => {
+  const run = (label: "startup" | "periodic"): void => {
+    // The list is computed when the pass starts (#593 R9). Nothing to
+    // walk (no project active or awake yet): skip, touch neither the
+    // backoff nor the verify clock, and look again next interval.
+    const list = orderForPass(projects());
+    if (list.length === 0) {
+      scheduleNext();
+      return;
+    }
     // Short correlation ID per reconcile pass so an operator can match
     // an "entered" log to its "completed/failed" log when multiple
     // passes overlap with watcher events in the surrounding output
@@ -391,11 +456,11 @@ function startReconciliation(
     const startedAt = Date.now();
     const trustStat = shouldTrustStat(label);
     console.error(
-      `[loctx reconcile ${traceId}] ${label} starting (${orderedProjects.length} project(s), ` +
+      `[loctx reconcile ${traceId}] ${label} starting (${list.length} project(s), ` +
         `${trustStat ? "stat fast path" : "content hash"})`,
     );
     runtime.reconciler
-      .reconcileAll(orderedProjects, { trustStat })
+      .reconcileAll(list, { trustStat })
       .then((summaries) => {
         if (!trustStat) lastVerifiedAt = startedAt;
         // `rebuild_pending_at` clearing moved into `reconcileProject`
@@ -424,12 +489,14 @@ function startReconciliation(
         // Schedule via setTimeout chain rather than setInterval so the
         // backoff updates take effect on the next tick rather than the
         // tick after.
-        if (label === "periodic" || label === "startup") scheduleNext();
+        scheduleNext();
       });
   };
 
   if (runOnStart) {
-    setImmediate(() => run("startup"));
+    setImmediate(() => {
+      if (!sched.isStopped()) run("startup");
+    });
   } else if (intervalSeconds > 0) {
     scheduleNext();
   }
@@ -572,56 +639,33 @@ export async function startWatchers(
   // Per-project try/catch so one failure (typically EMFILE on a workspace
   // larger than the kernel's inode budget) doesn't take down the whole
   // daemon. Failed projects show up in the registry with `state: failed`
-  // and surface in /watchers + doctor; the remaining projects keep their
-  // live updates. See #200.
+  // (attachProjectWatcher registers them) and surface in /watchers +
+  // doctor; the remaining projects keep their live updates. See #200.
   const settled = await Promise.all(
     projects.map(async (project) => {
-      const w = new WatcherService(project, runtime.indexer, {
-        debounceMs: config.watcher.debounceMs,
-        onEvent: (event, relPath) => {
-          console.error(`[loctx watch] ${event}\t${project.name}/${relPath}`);
-          // An accepted file event is use of the project (#592).
-          runtime.activity.touch(project.id, "watch");
-        },
-        onError: (event, relPath, err) => {
-          console.error(`[watcher] ${event} ${relPath}: ${err.message}`);
-          registry.markFailed(project.id, err.message);
-        },
-      });
       try {
-        await w.start();
+        return await attachProjectWatcher(project, runtime.indexer, registry, {
+          debounceMs: config.watcher.debounceMs,
+          onActivity: (id) => runtime.activity.touch(id, "watch"),
+        });
       } catch (err) {
         const message = errorMessage(err);
-        // Register the entry as failed so the UI and doctor have
-        // something to show. The watcher is not active; no events
-        // will fire for this project until the daemon restarts after
-        // the underlying issue is fixed.
-        registry.register({
-          projectId: project.id,
-          projectName: project.name,
-          projectRoot: project.root,
-          watcher: w,
-          startedAt: new Date().toISOString(),
-          state: "failed",
-          failureReason: message,
-        });
         console.error(`[loctx start] watcher failed for ${project.name}: ${message}`);
         if (looksLikeFdExhaustion(message)) {
           console.error(prefixedNofileHint());
         }
         return null;
       }
-      registry.register({
-        projectId: project.id,
-        projectName: project.name,
-        projectRoot: project.root,
-        watcher: w,
-        startedAt: new Date().toISOString(),
-      });
-      return w;
     }),
   );
   return settled.filter((w): w is WatcherService => w !== null);
+}
+
+/** Stop and unregister every registered watcher, boot-time or not (#593 R13). */
+export async function stopAllWatchers(registry: WatcherRegistry): Promise<void> {
+  await Promise.all(
+    registry.list().map((e) => detachProjectWatcher(e.projectId, registry).catch(() => undefined)),
+  );
 }
 
 // ---- web ---------------------------------------------------------------
@@ -631,6 +675,7 @@ async function startWeb(
   options: StartOptions,
   runtime: Runtime,
   watcherRegistry: WatcherRegistry | undefined,
+  lifecycle: ProjectLifecycle,
   onConfigWrite: () => void,
 ): Promise<() => Promise<void>> {
   const webDir = options.webDir ?? resolveWebDir();
@@ -647,6 +692,7 @@ async function startWeb(
       readonly config: Config;
       readonly runtime?: Runtime;
       readonly watcherRegistry?: WatcherRegistry;
+      readonly lifecycle?: ProjectLifecycle;
       readonly staticDir?: string;
       readonly onConfigWrite?: () => void | Promise<void>;
     }): { fetch: (req: Request) => Promise<Response> };
@@ -664,6 +710,7 @@ async function startWeb(
     runtime,
     staticDir,
     onConfigWrite,
+    lifecycle,
     ...(watcherRegistry !== undefined ? { watcherRegistry } : {}),
   });
   const handle = app.fetch;

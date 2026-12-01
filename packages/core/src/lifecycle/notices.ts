@@ -1,0 +1,64 @@
+/**
+ * Lifecycle notices on search responses (#593 R14).
+ *
+ * A sleeping project's index is still served, but it may be stale: no
+ * watcher has run since it fell asleep. The notice tells the caller
+ * which results that applies to. Pure; the searcher feeds it one
+ * `listProjects()` snapshot.
+ */
+
+import type { ProjectId } from "../models.js";
+import type { ResolvedScope } from "../retrieval/searcher.js";
+import type { ProjectRecord } from "../storage/state-types.js";
+import type { LifecycleState, PersistedLifecycleOp } from "./types.js";
+
+export interface LifecycleNotice {
+  readonly projectId: ProjectId;
+  readonly projectName: string;
+  readonly state: LifecycleState;
+  readonly op: PersistedLifecycleOp | null;
+  /** lifecycle_changed_at */
+  readonly since: string | null;
+  /** True for the project the request's `path` resolved to. */
+  readonly scoped: boolean;
+}
+
+export const MAX_LIFECYCLE_NOTICES = 20;
+
+function notice(rec: ProjectRecord, scoped: boolean): LifecycleNotice {
+  return Object.freeze({
+    projectId: rec.id,
+    projectName: rec.name,
+    state: rec.lifecycle,
+    op: rec.lifecycleOp,
+    since: rec.lifecycleChangedAt,
+    scoped,
+  });
+}
+
+/**
+ * Opted-in records only. The scoped project gets a notice when it is not
+ * awake or has an op in flight; a `mode: "all"` search adds every
+ * sleeping project that contributed a result. Scoped first, then by
+ * name; at most {@link MAX_LIFECYCLE_NOTICES}.
+ */
+export function lifecycleNotices(
+  records: ReadonlyArray<ProjectRecord>,
+  scope: Pick<ResolvedScope, "mode" | "project">,
+  resultProjectIds: ReadonlySet<ProjectId>,
+): ReadonlyArray<LifecycleNotice> {
+  const optedIn = records.filter((r) => r.active);
+  const scopedId = scope.mode !== "all" && scope.project !== null ? scope.project.id : null;
+  const scoped = optedIn
+    .filter((r) => r.id === scopedId && (r.lifecycle !== "awake" || r.lifecycleOp !== null))
+    .map((r) => notice(r, true));
+  // #594 adds archived and in-op projects here.
+  const others =
+    scope.mode === "all"
+      ? optedIn
+          .filter((r) => r.lifecycle === "sleeping" && resultProjectIds.has(r.id))
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .map((r) => notice(r, false))
+      : [];
+  return Object.freeze([...scoped, ...others].slice(0, MAX_LIFECYCLE_NOTICES));
+}

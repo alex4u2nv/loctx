@@ -1,4 +1,4 @@
-export { mapWithConcurrency } from "./concurrency.js";
+export { AsyncMutex, mapWithConcurrency } from "./concurrency.js";
 export {
   type ChunkerFn,
   type FileIndexResult,

@@ -24,8 +24,34 @@
   rows gain `lifecycle: { state, pinned, lastActivityAt, changedAt }`.
   Nothing sleeps or archives yet; this release only records. A DB at
   schema 14 refuses to open in an older loctx, as with every bump.
+- Projects can sleep (#593). A sleeping project stays opted in and
+  searchable but costs no background CPU: no watcher, no periodic
+  reconcile, no analyzer backfill, no health scoring. A scoped search
+  or tool call against it wakes it in the background and is served from
+  the existing index meanwhile; the wake attaches a watcher, runs one
+  stat-trusting reconcile that indexes edits made while it slept, and
+  backfills its analyzers. Workspace-wide searches return hits from
+  sleeping projects and never wake them. Every search response (HTTP
+  `/api/search` and MCP `search_workspace`) gains `lifecycle`: a notice
+  for the scoped project when it is not awake, and one per sleeping
+  project that contributed a hit, at most 20. Activating a sleeping
+  project wakes it. The daemon owns one `ProjectLifecycle` service
+  (`sleep`, `wake`, `noteUse`, `setPinned`); nothing puts a project to
+  sleep yet, since the scheduler (#595) and the CLI and UI verbs (#596)
+  come later. A daemon upgraded from an earlier build sees every project
+  awake and behaves as before.
 
 ### Changed
+
+- The daemon's periodic reconcile reads its project list at the start of
+  every pass (#593). A project activated from the web UI after boot is
+  reconciled on the next pass instead of after a restart, a deactivated
+  one stops being reconciled, and a daemon started with no active
+  project now reconciles once one is activated. Interrupted rebuilds
+  still go first, re-checked on every pass. Overlapping reconcile
+  batches now queue instead of interleaving, so `/api/status` always
+  describes one batch. Analyzer backfill skips deactivated projects.
+  Shutdown stops every watcher, including ones attached after boot.
 
 - `lizard`, `semgrep` and `ast-grep` run once per batch of files instead
   of once per file (#591). The enrichment queue groups waiting tasks
