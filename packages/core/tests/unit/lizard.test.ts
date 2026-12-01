@@ -5,7 +5,31 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { detectLizard, parseLizardCsv } from "../../src/analyzers/lizard.js";
+import {
+  detectLizard,
+  parseLizardCsv,
+  parseLizardRow,
+  splitCsvLine,
+} from "../../src/analyzers/lizard.js";
+
+/**
+ * Recorded with `lizard --csv "lizard fixture/shapes.ts"` (lizard
+ * 1.23.0, #598). The source, three exported TypeScript functions:
+ *
+ *   export function add(a: number, b: number): number           // line 1
+ *   export function joinLabels(items: Map<string, number>,      // line 5
+ *                              sep = ", ", quote = '"'): string
+ *   export function classify(n: number): string                 // line 17
+ *
+ * Lizard's TypeScript reader ends each range at the next function's
+ * first line, so `add` reads 1-5 although its body closes on line 3.
+ */
+const LIZARD_1_23_CSV = [
+  '4,1,19,2,5,"add@1-5@lizard fixture/shapes.ts","lizard fixture/shapes.ts","add","add ( a , b )",1,5',
+  '12,4,95,3,13,"joinLabels@5-17@lizard fixture/shapes.ts","lizard fixture/shapes.ts","joinLabels","joinLabels ( items Map , sep , quote )",5,17',
+  '5,4,36,1,5,"classify@17-21@lizard fixture/shapes.ts","lizard fixture/shapes.ts","classify","classify ( n )",17,21',
+  "",
+].join("\n");
 
 describe("parseLizardCsv", () => {
   it("parses lizard's CSV emit into per-function metrics", () => {
@@ -48,6 +72,54 @@ describe("parseLizardCsv", () => {
     const fns = parseLizardCsv("bare.py", csv).functions;
     expect(fns[0]?.lineFrom).toBe(1);
     expect(fns[0]?.lineTo).toBe(7);
+  });
+});
+
+describe("parseLizardCsv on lizard 1.23+ output (#598)", () => {
+  it("parses a recorded lizard 1.23 run into functions", () => {
+    const result = parseLizardCsv("lizard fixture/shapes.ts", LIZARD_1_23_CSV);
+    expect(result.functions).toEqual([
+      { name: "add", nloc: 4, ccn: 1, tokens: 19, parameters: 2, lineFrom: 1, lineTo: 5 },
+      { name: "joinLabels", nloc: 12, ccn: 4, tokens: 95, parameters: 3, lineFrom: 5, lineTo: 17 },
+      { name: "classify", nloc: 5, ccn: 4, tokens: 36, parameters: 1, lineFrom: 17, lineTo: 21 },
+    ]);
+  });
+
+  it("keeps the file column intact when the path contains a space", () => {
+    const [first] = LIZARD_1_23_CSV.split("\n");
+    expect(parseLizardRow(splitCsvLine(first ?? ""))?.file).toBe("lizard fixture/shapes.ts");
+  });
+
+  it("reads a long_name with commas and escaped quotes without shifting columns", () => {
+    const row =
+      '9,3,60,2,11,"fmt@4-14@src/f.cpp","src/f.cpp","fmt","fmt ( const char * sep = "", "" , int n )",4,14';
+    const cols = splitCsvLine(row);
+    expect(cols).toHaveLength(11);
+    expect(cols[8]).toBe('fmt ( const char * sep = ", " , int n )');
+    expect(parseLizardRow(cols)).toEqual({
+      file: "src/f.cpp",
+      metric: { name: "fmt", nloc: 9, ccn: 3, tokens: 60, parameters: 2, lineFrom: 4, lineTo: 14 },
+    });
+  });
+
+  it("falls back to the name@from-to@file location when start/end columns are missing", () => {
+    const cols = splitCsvLine('3,1,10,0,3,"f@7-9@a.ts","a.ts","f","f ( )"');
+    expect(parseLizardRow(cols)?.metric).toMatchObject({ lineFrom: 7, lineTo: 9 });
+  });
+
+  it("skips a malformed row and keeps the rest", () => {
+    const lines = LIZARD_1_23_CSV.split("\n");
+    const csv = [
+      lines[0],
+      '4,x,19,2,5,"bad@1-5@a.ts","a.ts","bad","bad ( )",1,5',
+      '"unterminated,1,2',
+      lines[2],
+    ].join("\n");
+    expect(parseLizardCsv("a.ts", csv).functions.map((f) => f.name)).toEqual(["add", "classify"]);
+  });
+
+  it("rejects a row with no usable line range", () => {
+    expect(parseLizardRow(splitCsvLine('4,1,19,2,5,"nowhere","a.ts","f","f ( )"'))).toBeNull();
   });
 });
 

@@ -17,6 +17,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { LIZARD_VERSION, parseLizardCsv } from "../../src/analyzers/lizard.js";
 import { DEFAULT_QUALITY_THRESHOLDS } from "../../src/analyzers/quality.js";
 import type { AnalyzerConfig } from "../../src/config.js";
 import { loadConfig } from "../../src/config.js";
@@ -359,12 +360,14 @@ describe("quality analyzer end-to-end (#522)", () => {
     writeDemoProject(projectRoot, join("src", "app.ts"), "export const answer = 42;\n");
     const project = Object.freeze({ id: projectId("demo-1"), name: "demo", root: projectRoot });
     const fileId = fileIdFor(project, "src/app.ts");
-    const lizardPayload = {
-      file: "app.ts",
-      functions: [
-        { name: "phantom", nloc: 2, ccn: 1, tokens: 8, parameters: 9, lineFrom: 1, lineTo: 2 },
-      ],
-    };
+    // Parsed from a lizard 1.23+ CSV row (quoted, `name@from-to@file`,
+    // trailing start/end columns) so the end-to-end path exercises the
+    // current format, not a hand-built payload (#598).
+    const lizardPayload = parseLizardCsv(
+      "app.ts",
+      '2,1,8,9,2,"phantom@1-2@app.ts","app.ts","phantom","phantom ( a , b , c , d , e , f , g , h , i )",1,2\n',
+    );
+    expect(lizardPayload.functions).toHaveLength(1);
 
     const runtime = await buildRuntime(
       makeTestConfig(projectRoot, join(tmp, "data"), { analyzers: qualityOnlyAnalyzers() }),
@@ -376,7 +379,7 @@ describe("quality analyzer end-to-end (#522)", () => {
       runtime.state.upsertFileEnrichment({
         fileId,
         analyzer: "lizard",
-        analyzerVersion: 1,
+        analyzerVersion: LIZARD_VERSION,
         contentSha: "stale-sha-from-previous-content",
         status: "complete",
         payloadJson: JSON.stringify(lizardPayload),
@@ -397,7 +400,7 @@ describe("quality analyzer end-to-end (#522)", () => {
       runtime.enrichments.enqueue({
         id: `lizard:${fileId}`,
         analyzer: "lizard",
-        analyzerVersion: 1,
+        analyzerVersion: LIZARD_VERSION,
         contentSha: file.contentSha,
         fileId,
         project,
