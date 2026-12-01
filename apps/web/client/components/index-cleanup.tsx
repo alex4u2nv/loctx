@@ -343,8 +343,6 @@ export function IndexCleanup({
           </>
         ) : null}
         <span className="sep">·</span>
-        <Link to="/projects">projects</Link>
-        <span className="sep">·</span>
         <Link to="/config#cfg-lifecycle">lifecycle settings</Link>
       </p>
     </article>
