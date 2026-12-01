@@ -29,6 +29,7 @@ import {
   type SectionField,
   sectionRecord,
 } from "./config-merge.js";
+import { LIFECYCLE_MODES, type LifecycleMode } from "./lifecycle/plan.js";
 import {
   defaultPaths,
   ensurePaths,
@@ -339,6 +340,28 @@ export interface NetworkConfig {
   readonly proxy: string | null;
 }
 
+/**
+ * Project lifecycle scheduler (#595). Idle projects sleep, then archive.
+ *
+ *   - `mode`              off: plan nothing. suggest (default): compute and
+ *                         show the plan, move nothing. auto: apply it hourly.
+ *   - `sleepAfterDays`    idle days before an opted-in awake project sleeps;
+ *                         0 = never sleep automatically.
+ *   - `archiveAfterDays`  idle days before archiving; 0 = never archive by
+ *                         age. When both are positive the effective
+ *                         threshold is the larger of the two.
+ *   - `diskBudgetMb`      archive least-recently-used projects until the
+ *                         footprint fits (MiB); 0 = no budget.
+ *
+ * Wake-on-use and user actions work in every mode.
+ */
+export interface LifecycleConfig {
+  readonly mode: LifecycleMode;
+  readonly sleepAfterDays: number;
+  readonly archiveAfterDays: number;
+  readonly diskBudgetMb: number;
+}
+
 /** Background-work policy tied to the machine's resources (#590). */
 export interface ResourcesConfig {
   /**
@@ -361,6 +384,7 @@ export interface Config {
   readonly retrieval: RetrievalConfig;
   readonly reconciliation: ReconciliationConfig;
   readonly maintenance: MaintenanceConfig;
+  readonly lifecycle: LifecycleConfig;
   readonly discovery: DiscoveryConfig;
   readonly analyzers: AnalyzerConfig;
   readonly mcp: McpConfig;
@@ -408,6 +432,15 @@ const DEFAULT_RECONCILIATION: ReconciliationConfig = Object.freeze({
 const DEFAULT_MAINTENANCE: MaintenanceConfig = Object.freeze({
   compactIntervalHours: 24,
 });
+
+export const DEFAULT_LIFECYCLE: LifecycleConfig = Object.freeze({
+  mode: "suggest",
+  sleepAfterDays: 7,
+  archiveAfterDays: 30,
+  diskBudgetMb: 0,
+});
+
+const VALID_LIFECYCLE_MODES: ReadonlySet<LifecycleMode> = new Set(LIFECYCLE_MODES);
 
 const DEFAULT_MCP_LOG_MAX_ROWS = 200;
 const DEFAULT_MCP: McpConfig = Object.freeze({
@@ -547,6 +580,7 @@ export function loadConfig(options?: string | LoadConfigOptions): Config {
     retrieval: merged.retrieval,
     reconciliation: merged.reconciliation,
     maintenance: merged.maintenance,
+    lifecycle: merged.lifecycle,
     discovery: merged.discovery,
     analyzers: merged.analyzers,
     mcp: merged.mcp,
@@ -607,6 +641,7 @@ interface MergedFields {
   readonly retrieval: RetrievalConfig;
   readonly reconciliation: ReconciliationConfig;
   readonly maintenance: MaintenanceConfig;
+  readonly lifecycle: LifecycleConfig;
   readonly discovery: DiscoveryConfig;
   readonly analyzers: AnalyzerConfig;
   readonly mcp: McpConfig;
@@ -628,6 +663,7 @@ function mergeFields(
     retrieval: mergeRetrieval(global, sources),
     reconciliation: mergeReconciliation(global, sources),
     maintenance: mergeMaintenance(global, sources),
+    lifecycle: mergeLifecycle(global, sources),
     discovery: mergeDiscovery(global, sources),
     analyzers: mergeAnalyzers(global, sources),
     mcp: mergeMcp(global, sources),
@@ -785,6 +821,40 @@ function mergeMaintenance(
       "compact_interval_hours",
       INT_NON_NEG,
       DEFAULT_MAINTENANCE.compactIntervalHours,
+    ),
+  });
+}
+
+function mergeLifecycle(
+  global: Record<string, unknown> | null,
+  sources: Record<string, ConfigSource>,
+): LifecycleConfig {
+  const pick = makePicker(sectionRecord(global, "lifecycle", "<global>"), sources);
+  const mode = pick("lifecycle.mode", "mode", STR, DEFAULT_LIFECYCLE.mode);
+  if (!VALID_LIFECYCLE_MODES.has(mode as LifecycleMode)) {
+    throw new ConfigError(
+      `lifecycle.mode must be one of ${[...VALID_LIFECYCLE_MODES].join(", ")} (got '${mode}')`,
+    );
+  }
+  return Object.freeze({
+    mode: mode as LifecycleMode,
+    sleepAfterDays: pick(
+      "lifecycle.sleepAfterDays",
+      "sleep_after_days",
+      INT_NON_NEG,
+      DEFAULT_LIFECYCLE.sleepAfterDays,
+    ),
+    archiveAfterDays: pick(
+      "lifecycle.archiveAfterDays",
+      "archive_after_days",
+      INT_NON_NEG,
+      DEFAULT_LIFECYCLE.archiveAfterDays,
+    ),
+    diskBudgetMb: pick(
+      "lifecycle.diskBudgetMb",
+      "disk_budget_mb",
+      INT_NON_NEG,
+      DEFAULT_LIFECYCLE.diskBudgetMb,
     ),
   });
 }

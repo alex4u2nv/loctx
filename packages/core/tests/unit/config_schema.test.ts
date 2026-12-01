@@ -169,3 +169,66 @@ describe("embedding.threads and resources.onBattery (#590)", () => {
     expect(validatePatch({ "resources.onBattery": "sometimes" })).toHaveLength(1);
   });
 });
+
+describe("lifecycle section (#595)", () => {
+  it("is in the schema after maintenance with the same defaults as loadConfig", () => {
+    const ids = CONFIG_SCHEMA.map((s) => s.id);
+    expect(ids.indexOf("lifecycle")).toBe(ids.indexOf("maintenance") + 1);
+    expect(getField("lifecycle.mode")).toMatchObject({
+      yamlPath: ["lifecycle", "mode"],
+      type: "enum",
+      default: "suggest",
+      enumValues: ["off", "suggest", "auto"],
+    });
+    expect(getField("lifecycle.sleepAfterDays")).toMatchObject({
+      yamlPath: ["lifecycle", "sleep_after_days"],
+      type: "int",
+      default: 7,
+      min: 0,
+      max: 3650,
+    });
+    expect(getField("lifecycle.archiveAfterDays")).toMatchObject({
+      yamlPath: ["lifecycle", "archive_after_days"],
+      default: 30,
+      min: 0,
+      max: 3650,
+    });
+    expect(getField("lifecycle.diskBudgetMb")).toMatchObject({
+      yamlPath: ["lifecycle", "disk_budget_mb"],
+      default: 0,
+      min: 0,
+      max: 1_048_576,
+    });
+    const tmp = mkTmpDir("loctx-schema-");
+    const saved = { data: process.env["LOCTX_DATA_DIR"], cfg: process.env["LOCTX_CONFIG_DIR"] };
+    process.env["LOCTX_DATA_DIR"] = join(tmp, "data");
+    process.env["LOCTX_CONFIG_DIR"] = join(tmp, "cfg");
+    try {
+      const config = loadConfig({ configPath: join(tmp, "missing.yaml") });
+      const values = Object.fromEntries(effectiveSettings(config).map((s) => [s.key, s.value]));
+      for (const key of [
+        "lifecycle.mode",
+        "lifecycle.sleepAfterDays",
+        "lifecycle.archiveAfterDays",
+        "lifecycle.diskBudgetMb",
+      ]) {
+        expect(values[key], key).toEqual(getField(key)?.default);
+      }
+    } finally {
+      restoreEnv("LOCTX_DATA_DIR", saved.data);
+      restoreEnv("LOCTX_CONFIG_DIR", saved.cfg);
+      rmTmpDir(tmp);
+    }
+  });
+
+  it("validatePatch accepts the three modes and rejects others and out-of-range days", () => {
+    for (const mode of ["off", "suggest", "auto"]) {
+      expect(validatePatch({ "lifecycle.mode": mode })).toHaveLength(0);
+    }
+    expect(validatePatch({ "lifecycle.mode": "sometimes" })).toHaveLength(1);
+    expect(validatePatch({ "lifecycle.sleepAfterDays": 0 })).toHaveLength(0);
+    expect(validatePatch({ "lifecycle.sleepAfterDays": -1 })).toHaveLength(1);
+    expect(validatePatch({ "lifecycle.archiveAfterDays": 3651 })).toHaveLength(1);
+    expect(validatePatch({ "lifecycle.diskBudgetMb": 1_048_577 })).toHaveLength(1);
+  });
+});

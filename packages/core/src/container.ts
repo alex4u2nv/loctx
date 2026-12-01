@@ -11,7 +11,7 @@
  * deterministic from a `Config` snapshot.
  */
 
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import {
@@ -85,6 +85,7 @@ import {
   type FileEnrichmentRow,
   type ProjectHealthSnapshot,
   type ProjectRecord,
+  pathSizeBytes,
   StateStore,
   type VectorStore,
 } from "./storage/index.js";
@@ -902,9 +903,9 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
       maintenance.running = true;
       maintenance.startedAt = new Date().toISOString();
       try {
-        const vectorsBefore = dirSizeBytes(config.paths.vectorDir);
+        const vectorsBefore = pathSizeBytes(config.paths.vectorDir);
         await vectors.compact();
-        const vectorsAfter = dirSizeBytes(config.paths.vectorDir);
+        const vectorsAfter = pathSizeBytes(config.paths.vectorDir);
         // Same pass reclaims SQLite (#582, #583): orphan sweep, gated
         // VACUUM, WAL truncate. Reported together so every caller (the
         // timer, the admin button, MCP) shows total bytes freed.
@@ -1171,26 +1172,6 @@ function qualityPorts(runtime: Pick<Runtime, "config" | "state" | "vectors">): Q
       },
     },
   };
-}
-
-/** Recursive on-disk size of a directory in bytes (best-effort). */
-function dirSizeBytes(dir: string): number {
-  let total = 0;
-  try {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const p = join(dir, entry.name);
-      if (entry.isDirectory()) total += dirSizeBytes(p);
-      else
-        try {
-          total += statSync(p).size;
-        } catch {
-          // unreadable file — skip
-        }
-    }
-  } catch {
-    // missing dir — 0
-  }
-  return total;
 }
 
 /**

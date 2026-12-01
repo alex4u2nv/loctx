@@ -197,6 +197,53 @@ describe("loadConfig precedence chain", () => {
     );
   });
 
+  it("lifecycle defaults to suggest / 7 / 30 / 0 when the section is missing (#595)", () => {
+    const config = loadConfig({ configPath });
+    expect(config.lifecycle).toEqual({
+      mode: "suggest",
+      sleepAfterDays: 7,
+      archiveAfterDays: 30,
+      diskBudgetMb: 0,
+    });
+    for (const key of [
+      "lifecycle.mode",
+      "lifecycle.sleepAfterDays",
+      "lifecycle.archiveAfterDays",
+      "lifecycle.diskBudgetMb",
+    ]) {
+      expect(config.sources[key]).toBe("default");
+    }
+  });
+
+  it("lifecycle loads YAML values and stamps their source (#595)", () => {
+    writeFileSync(
+      configPath,
+      "lifecycle:\n  mode: auto\n  sleep_after_days: 0\n  archive_after_days: 3\n  disk_budget_mb: 2048\n",
+      "utf-8",
+    );
+    const config = loadConfig({ configPath });
+    expect(config.lifecycle).toEqual({
+      mode: "auto",
+      sleepAfterDays: 0,
+      archiveAfterDays: 3,
+      diskBudgetMb: 2048,
+    });
+    expect(config.sources["lifecycle.mode"]).toBe("global");
+    expect(config.sources["lifecycle.diskBudgetMb"]).toBe("global");
+  });
+
+  it("lifecycle rejects an unknown mode and negative integers (#595)", () => {
+    writeFileSync(configPath, "lifecycle:\n  mode: sometimes\n", "utf-8");
+    expect(() => loadConfig({ configPath })).toThrow(ConfigError);
+    expect(() => loadConfig({ configPath })).toThrow(
+      /lifecycle\.mode must be one of off, suggest, auto/,
+    );
+    for (const key of ["sleep_after_days", "archive_after_days", "disk_budget_mb"]) {
+      writeFileSync(configPath, `lifecycle:\n  ${key}: -1\n`, "utf-8");
+      expect(() => loadConfig({ configPath }), key).toThrow(ConfigError);
+    }
+  });
+
   it("MCP admin tool is off by default and opt-in via mcp.admin_enabled", () => {
     expect(loadConfig({ configPath }).mcp.adminEnabled).toBe(false);
     writeFileSync(configPath, "mcp:\n  admin_enabled: true\n", "utf-8");

@@ -172,6 +172,12 @@ reconciliation:
   interval_seconds: 600
   verify_interval_hours: 24   # periodic passes trust size + mtime; one pass per day re-hashes
 
+lifecycle:
+  mode: suggest            # off | suggest (list candidates, move nothing) | auto (apply hourly)
+  sleep_after_days: 7      # idle days before a project sleeps; 0 = never
+  archive_after_days: 30   # idle days before it is archived; 0 = never by age
+  disk_budget_mb: 0        # archive least-recently-used projects to fit; 0 = no budget
+
 resources:
   on_battery: defer   # defer: background upkeep waits for mains; normal: run as on mains
 ```

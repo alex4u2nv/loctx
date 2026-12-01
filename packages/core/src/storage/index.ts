@@ -1,3 +1,10 @@
+export {
+  archiveSizeBytes,
+  attributeIndexBytes,
+  freeDiskBytes,
+  indexSizeBytes,
+  pathSizeBytes,
+} from "./disk.js";
 export { quoteSql } from "./quote.js";
 export {
   type ChunkInsert,
