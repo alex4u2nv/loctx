@@ -54,6 +54,11 @@ lifecycle:
   sleep_after_days: 7      # 0 = never sleep automatically
   archive_after_days: 30   # 0 = never archive by age
   disk_budget_mb: 0        # 0 = no budget
+  # A project whose folder is gone: archive (restored if it comes back) |
+  # purge | suggest | ignore. Acts in suggest and auto modes; off disables.
+  missing_folder: archive
+  missing_grace_minutes: 60      # how long the folder must stay missing first
+  missing_purge_after_days: 30   # purge an archive still missing this long; 0 = keep
 
 # Background work on battery. defer (default): periodic reconcile,
 # auto-compaction, health scoring and the startup analyzer backfill wait

@@ -64,6 +64,7 @@ import {
 } from "./analyzers/semantic-duplicates.js";
 import type { Config } from "./config.js";
 import { DEFAULT_PROJECT_MARKERS, type MarkerSpec, WorkspaceDiscovery } from "./discovery.js";
+import { isDirectory } from "./discovery-inventory.js";
 import {
   type EmbeddingProvider,
   FakeEmbeddingProvider,
@@ -76,6 +77,7 @@ import { type FilteringRules, loadFilteringRules, ProjectFilter } from "./filter
 import { combinedGitignore } from "./gitignore.js";
 import { ProjectIndexer, Reconciler } from "./indexing/index.js";
 import { createProjectActivity, type ProjectActivity } from "./lifecycle/index.js";
+import { createReclaimScheduler, type ReclaimScheduler } from "./maintenance-reclaim.js";
 import type { FileId, Project, ProjectId } from "./models.js";
 import { applyNetworkSettings } from "./network.js";
 import { BackgroundGate, PowerSource } from "./power.js";
@@ -104,6 +106,8 @@ export interface MaintenanceStatus {
   readonly lastRunAt: string | null;
   /** Bytes reclaimed by the last completed pass; null until one completes. */
   readonly lastFreedBytes: number | null;
+  /** #616: when the pending reclaim pass after an archive or purge runs; null when none. */
+  readonly reclaimDueAt: string | null;
 }
 
 export interface BackfillOptions {
@@ -113,33 +117,58 @@ export interface BackfillOptions {
   readonly projectIds?: ReadonlyArray<ProjectId>;
 }
 
+/** What a backfill walks, and the projects it leaves out because their folder is gone (#616). */
+export interface BackfillScope {
+  /** Opted in, awake, root present, in `projectIds` when given. */
+  readonly targets: ReadonlyArray<ProjectRecord>;
+  /** Opted in and awake but the root is not an existing directory: skipped. */
+  readonly skipped: ReadonlyArray<ProjectRecord>;
+  /** Every recorded project in scope whose root is missing, opted in or not. */
+  readonly missing: ReadonlyArray<ProjectRecord>;
+}
+
 /**
- * Projects analyzer backfill walks (#593 R12): opted in, awake, and in
- * `projectIds` when given. Sleeping and deactivated projects get no
- * background work.
+ * Split the recorded projects for a backfill (#593 R12, #616). Sleeping
+ * and deactivated projects get no background work; neither does a
+ * project whose root folder is missing, where every analyzer task would
+ * fail with ENOENT. One stat per recorded project in scope.
  */
+export function backfillScope(
+  state: Pick<StateStore, "listProjects">,
+  projectIds?: ReadonlyArray<ProjectId>,
+  rootExists: (path: string) => boolean = isDirectory,
+): BackfillScope {
+  const inScope = state
+    .listProjects()
+    .filter((p) => projectIds === undefined || projectIds.includes(p.id));
+  const missingIds = new Set(inScope.filter((p) => !rootExists(p.root)).map((p) => p.id));
+  const wanted = inScope.filter((p) => p.active && p.lifecycle === "awake");
+  return Object.freeze({
+    targets: Object.freeze(wanted.filter((p) => !missingIds.has(p.id))),
+    skipped: Object.freeze(wanted.filter((p) => missingIds.has(p.id))),
+    missing: Object.freeze(inScope.filter((p) => missingIds.has(p.id))),
+  });
+}
+
+/** Projects analyzer backfill walks: {@link backfillScope}'s targets. */
 export function backfillProjects(
   state: Pick<StateStore, "listProjects">,
   projectIds?: ReadonlyArray<ProjectId>,
+  rootExists: (path: string) => boolean = isDirectory,
 ): ReadonlyArray<ProjectRecord> {
-  return state
-    .listProjects()
-    .filter(
-      (p) =>
-        p.active &&
-        p.lifecycle === "awake" &&
-        (projectIds === undefined || projectIds.includes(p.id)),
-    );
+  return backfillScope(state, projectIds, rootExists).targets;
 }
 
 /**
  * Boot-time code-health backfill (#health, #593 R12): opted-in, awake
- * projects with no snapshot, or one from an older HEALTH_VERSION.
+ * projects with their folder present (#616) and no snapshot, or one
+ * from an older HEALTH_VERSION.
  */
 export function healthBackfillTargets(
   state: Pick<StateStore, "listProjects" | "listProjectHealth">,
+  rootExists: (path: string) => boolean = isDirectory,
 ): ReadonlyArray<Project> {
-  return backfillProjects(state)
+  return backfillProjects(state, undefined, rootExists)
     .filter((p) => {
       const latest = state.listProjectHealth(p.id, 1)[0];
       return latest === undefined || latest.version !== HEALTH_VERSION;
@@ -195,6 +224,12 @@ export interface Runtime {
    * freed.
    */
   readonly compactVectors: () => Promise<{ beforeBytes: number; afterBytes: number }>;
+  /**
+   * #616: the debounced reclaim pass (`compactVectors`) after an archive
+   * or purge; one pass about a minute after the last request, never
+   * during a reconcile or another pass. Stopped by `close()`.
+   */
+  readonly reclaim: ReclaimScheduler;
   /** Snapshot of the background compaction pass — running flag + last result. */
   readonly maintenanceStatus: () => MaintenanceStatus;
   /**
@@ -825,6 +860,50 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
     lastFreedBytes: null as number | null,
   };
 
+  const compactVectors = async (): Promise<{ beforeBytes: number; afterBytes: number }> => {
+    maintenance.running = true;
+    maintenance.startedAt = new Date().toISOString();
+    try {
+      const vectorsBefore = pathSizeBytes(config.paths.vectorDir);
+      await vectors.compact();
+      const vectorsAfter = pathSizeBytes(config.paths.vectorDir);
+      // Same pass reclaims SQLite (#582, #583): orphan sweep, gated
+      // VACUUM, WAL truncate. Reported together so every caller (the
+      // timer, the admin button, MCP) shows total bytes freed.
+      // Best-effort: another connection (stdio MCP, a CLI command) can
+      // make VACUUM throw SQLITE_BUSY, and that must not discard the
+      // vector compaction that already succeeded.
+      const sqliteBefore = state.diskBytes();
+      try {
+        const sqlite = state.maintain();
+        if (sqlite.vacuumed || sqlite.orphanEnrichments > 0) {
+          console.error(
+            `[loctx compact] sqlite: vacuumed=${sqlite.vacuumed}, ` +
+              `orphan enrichments removed=${sqlite.orphanEnrichments}`,
+          );
+        }
+      } catch (err) {
+        console.error(`[loctx compact] sqlite maintenance skipped: ${(err as Error).message}`);
+      }
+      const beforeBytes = vectorsBefore + sqliteBefore;
+      const afterBytes = vectorsAfter + state.diskBytes();
+      maintenance.lastRunAt = new Date().toISOString();
+      maintenance.lastFreedBytes = Math.max(0, beforeBytes - afterBytes);
+      return { beforeBytes, afterBytes };
+    } finally {
+      maintenance.running = false;
+    }
+  };
+
+  // #616: one maintenance pass about a minute after the last archive or
+  // purge, instead of waiting up to a day for the periodic one.
+  const reclaim = createReclaimScheduler({
+    run: compactVectors,
+    busy: () =>
+      reconciler.status().running ? "reconcile" : maintenance.running ? "maintenance" : null,
+    allow: () => backgroundGate.allow("reclaim after archive/purge"),
+  });
+
   // Backfill (#health): active projects indexed before this scoring
   // model — no snapshot, or one from an older HEALTH_VERSION — get
   // scored once the runtime is up. Same debounce as everything else and
@@ -846,6 +925,23 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
     tools,
     backgroundGate,
     backfillAnalyzers: async (targets?: ReadonlyArray<string>, options?: BackfillOptions) => {
+      const scope = backfillScope(state, options?.projectIds);
+      // #616: a missing folder gets no tasks, and the `failed` rows its
+      // earlier tasks left (ENOENT) go, so existing installs recover at
+      // the next boot and the files are re-enqueued once the folder is
+      // back. Before the backgroundEnabled check: cleanup is not analysis.
+      const cleared = scope.missing.reduce(
+        (n, p) => n + state.deleteFailedEnrichmentsForProject(p.id),
+        0,
+      );
+      if (scope.skipped.length > 0 || cleared > 0) {
+        console.error(
+          `[loctx analyzers] backfill skipped ${scope.skipped.length} project(s) whose folder is missing` +
+            (cleared > 0
+              ? `; removed ${cleared} failed enrichment row(s) under missing folders`
+              : ""),
+        );
+      }
       if (!config.analyzers.backgroundEnabled) return { enqueued: 0 };
       const background = options?.background === true;
       // Settle a power probe first so the queue's first drain does not
@@ -866,7 +962,7 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
         }),
       );
       let enqueued = 0;
-      for (const proj of backfillProjects(state, options?.projectIds)) {
+      for (const proj of scope.targets) {
         const project: Project = { id: proj.id, name: proj.name, root: proj.root };
         for (const a of wanted) {
           const command = a.command(config);
@@ -899,42 +995,11 @@ export async function buildRuntime(config: Config): Promise<Runtime> {
       }
       return { enqueued };
     },
-    compactVectors: async () => {
-      maintenance.running = true;
-      maintenance.startedAt = new Date().toISOString();
-      try {
-        const vectorsBefore = pathSizeBytes(config.paths.vectorDir);
-        await vectors.compact();
-        const vectorsAfter = pathSizeBytes(config.paths.vectorDir);
-        // Same pass reclaims SQLite (#582, #583): orphan sweep, gated
-        // VACUUM, WAL truncate. Reported together so every caller (the
-        // timer, the admin button, MCP) shows total bytes freed.
-        // Best-effort: another connection (stdio MCP, a CLI command) can
-        // make VACUUM throw SQLITE_BUSY, and that must not discard the
-        // vector compaction that already succeeded.
-        const sqliteBefore = state.diskBytes();
-        try {
-          const sqlite = state.maintain();
-          if (sqlite.vacuumed || sqlite.orphanEnrichments > 0) {
-            console.error(
-              `[loctx compact] sqlite: vacuumed=${sqlite.vacuumed}, ` +
-                `orphan enrichments removed=${sqlite.orphanEnrichments}`,
-            );
-          }
-        } catch (err) {
-          console.error(`[loctx compact] sqlite maintenance skipped: ${(err as Error).message}`);
-        }
-        const beforeBytes = vectorsBefore + sqliteBefore;
-        const afterBytes = vectorsAfter + state.diskBytes();
-        maintenance.lastRunAt = new Date().toISOString();
-        maintenance.lastFreedBytes = Math.max(0, beforeBytes - afterBytes);
-        return { beforeBytes, afterBytes };
-      } finally {
-        maintenance.running = false;
-      }
-    },
-    maintenanceStatus: () => ({ ...maintenance }),
+    compactVectors,
+    reclaim,
+    maintenanceStatus: () => ({ ...maintenance, reclaimDueAt: reclaim.dueAt() }),
     close: async () => {
+      reclaim.stop();
       // Best-effort: publishes any pending batch to still-attached
       // listeners. The long-lived daemon tears down harder than this
       // (its shutdown SIGKILLs without runtime.close()) — losing the

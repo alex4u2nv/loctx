@@ -26,7 +26,15 @@ export function fakeConfig(overrides: Partial<Config> = {}): Config {
       logDir: "/tmp/loctx-test-data/logs",
       archiveDir: "/tmp/loctx-test-data/archives",
     },
-    lifecycle: { mode: "suggest", sleepAfterDays: 7, archiveAfterDays: 30, diskBudgetMb: 0 },
+    lifecycle: {
+      mode: "suggest",
+      sleepAfterDays: 7,
+      archiveAfterDays: 30,
+      diskBudgetMb: 0,
+      missingFolder: "archive",
+      missingGraceMinutes: 60,
+      missingPurgeAfterDays: 30,
+    },
     ...overrides,
   } as unknown as Config;
 }
@@ -53,6 +61,8 @@ export interface FakeRuntimeParts {
   readonly vectors?: Partial<Runtime["vectors"]>;
   readonly compactVectors?: Runtime["compactVectors"];
   readonly activity?: Partial<Runtime["activity"]>;
+  /** #616: records reclaim requests. */
+  readonly reclaim?: Partial<Runtime["reclaim"]>;
 }
 
 /** A tracker that records every touch, for the #592 activity tests. */
@@ -103,6 +113,8 @@ export function fakeRuntime(parts: FakeRuntimeParts = {}): Runtime {
       deleteProject: () => undefined,
       discardArchiveState: () => false,
       touchProject: () => true,
+      chunkCountsByProject: () => new Map(),
+      fileStatsByProject: () => new Map(),
       ...parts.state,
     },
     reconciler: {
@@ -127,6 +139,20 @@ export function fakeRuntime(parts: FakeRuntimeParts = {}): Runtime {
     },
     compactVectors: parts.compactVectors ?? (async () => ({ beforeBytes: 0, afterBytes: 0 })),
     activity: { touch: () => undefined, onTouch: () => () => undefined, ...parts.activity },
+    reclaim: {
+      request: () => undefined,
+      stop: () => undefined,
+      dueAt: () => null,
+      ...parts.reclaim,
+    },
+    maintenanceStatus: () => ({
+      running: false,
+      startedAt: null,
+      lastRunAt: null,
+      lastFreedBytes: null,
+      reclaimDueAt: null,
+    }),
+    config: fakeConfig(),
   } as unknown as Runtime;
 }
 

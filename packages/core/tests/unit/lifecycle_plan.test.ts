@@ -13,6 +13,7 @@ import {
   DAY_MS,
   type LifecyclePlanInput,
   type LifecyclePolicy,
+  missingOutlookOf,
   type PlanCandidate,
   type PlannedAction,
   planLifecycle,
@@ -31,6 +32,9 @@ const POLICY: LifecyclePolicy = Object.freeze({
   sleepAfterDays: 7,
   archiveAfterDays: 30,
   diskBudgetMb: 0,
+  missingFolder: "archive",
+  missingGraceMinutes: 60,
+  missingPurgeAfterDays: 30,
 });
 
 function cand(name: string, over: Partial<PlanCandidate> = {}): PlanCandidate {
@@ -46,6 +50,9 @@ function cand(name: string, over: Partial<PlanCandidate> = {}): PlanCandidate {
     hasData: true,
     indexBytes: 1_000_000,
     changedOnDisk: false,
+    missing: false,
+    missingSince: null,
+    archiveReason: null,
     ...over,
   });
 }
@@ -267,6 +274,231 @@ describe("planLifecycle: age rules", () => {
       ["w", 2, 0],
       ["s", 7, 0],
     ]);
+  });
+});
+
+describe("planLifecycle: missing folders (#616)", () => {
+  interface Row {
+    readonly name: string;
+    readonly c: Partial<PlanCandidate>;
+    readonly policy?: Partial<LifecyclePolicy>;
+    /** `verb:name:reason:auto|listed` */
+    readonly want: ReadonlyArray<string>;
+  }
+  const minsAgo = (m: number): string => ago(m * 60_000);
+  /** Missing for `m` minutes. */
+  const gone = (m: number, over: Partial<PlanCandidate> = {}): Partial<PlanCandidate> => ({
+    missing: true,
+    missingSince: minsAgo(m),
+    ...over,
+  });
+  const full = (actions: ReadonlyArray<PlannedAction>): string[] =>
+    actions.map((a) => `${a.verb}:${a.projectName}:${a.reason}:${a.automatic ? "auto" : "listed"}`);
+
+  const MODES = ["suggest", "auto"] as const;
+  const rows: ReadonlyArray<Row> = [
+    // mode off disables the missing-folder policy too.
+    ...(["archive", "purge", "suggest", "ignore"] as const).map((missingFolder) => ({
+      name: `off × ${missingFolder}: nothing`,
+      c: gone(10_000),
+      policy: { mode: "off" as const, missingFolder },
+      want: [],
+    })),
+    // archive: grace boundary, in suggest and auto alike, automatic.
+    ...MODES.flatMap((mode) => [
+      {
+        name: `${mode} × archive: one minute short of the grace: nothing (never a sleep)`,
+        c: gone(59, { lastActivityAt: daysAgo(90) }),
+        policy: { mode },
+        want: [],
+      },
+      {
+        name: `${mode} × archive: at the grace: automatic archive`,
+        c: gone(60),
+        policy: { mode },
+        want: ["archive:p:folder-missing:auto"],
+      },
+      {
+        name: `${mode} × purge: at the grace: automatic purge`,
+        c: gone(60),
+        policy: { mode, missingFolder: "purge" as const },
+        want: ["purge:p:folder-missing:auto"],
+      },
+      {
+        name: `${mode} × purge: short of the grace: nothing`,
+        c: gone(59),
+        policy: { mode, missingFolder: "purge" as const },
+        want: [],
+      },
+      {
+        name: `${mode} × suggest: listed at once, not automatic`,
+        c: gone(0),
+        policy: { mode, missingFolder: "suggest" as const },
+        want: ["archive:p:folder-missing:listed"],
+      },
+      {
+        name: `${mode} × ignore: nothing, ever`,
+        c: gone(100_000, { lastActivityAt: daysAgo(400) }),
+        policy: { mode, missingFolder: "ignore" as const },
+        want: [],
+      },
+    ]),
+    {
+      name: "grace 0: archived on the first tick",
+      c: gone(0),
+      policy: { missingGraceMinutes: 0 },
+      want: ["archive:p:folder-missing:auto"],
+    },
+    {
+      name: "not yet stamped (missingSince null) counts as missing for 0 minutes",
+      c: { missing: true },
+      want: [],
+    },
+    {
+      name: "not opted in still archives",
+      c: gone(120, { optedIn: false }),
+      want: ["archive:p:folder-missing:auto"],
+    },
+    {
+      name: "sleeping and changed on disk: archive, never a wake",
+      c: gone(120, { lifecycle: "sleeping", changedOnDisk: true }),
+      want: ["archive:p:folder-missing:auto"],
+    },
+    { name: "pinned: left alone", c: gone(100_000, { pinned: true }), want: [] },
+    {
+      name: "pinned under purge: left alone",
+      c: gone(100_000, { pinned: true }),
+      policy: { missingFolder: "purge" },
+      want: [],
+    },
+    { name: "busy: left alone", c: gone(100_000, { busy: true }), want: [] },
+    { name: "no data: nothing to archive", c: gone(120, { hasData: false }), want: [] },
+    {
+      name: "no data under purge: the record is purged",
+      c: gone(120, { hasData: false }),
+      policy: { missingFolder: "purge" },
+      want: ["purge:p:folder-missing:auto"],
+    },
+    // Retention of an archive whose folder stays missing.
+    {
+      name: "archived, missing one minute short of 30 days: kept",
+      c: gone(30 * 24 * 60 - 1, { lifecycle: "archived", indexBytes: 0 }),
+      want: [],
+    },
+    {
+      name: "archived, missing 30 days: purged (missing-retention)",
+      c: gone(30 * 24 * 60, { lifecycle: "archived", indexBytes: 0 }),
+      want: ["purge:p:missing-retention:auto"],
+    },
+    {
+      name: "missing_purge_after_days 0 keeps the archive forever",
+      c: gone(10_000_000, { lifecycle: "archived", indexBytes: 0 }),
+      policy: { missingPurgeAfterDays: 0 },
+      want: [],
+    },
+    {
+      name: "pinned archive past retention: kept",
+      c: gone(10_000_000, { lifecycle: "archived", indexBytes: 0, pinned: true }),
+      want: [],
+    },
+    // Folder back.
+    {
+      name: "archived while missing, folder back: automatic restore",
+      c: { lifecycle: "archived", archiveReason: "folder-missing", indexBytes: 0 },
+      want: ["restore:p:folder-returned:auto"],
+    },
+    {
+      name: "folder back restores a pinned project too",
+      c: { lifecycle: "archived", archiveReason: "folder-missing", pinned: true, indexBytes: 0 },
+      want: ["restore:p:folder-returned:auto"],
+    },
+    {
+      name: "an idle-archived project is not restored when its folder is present",
+      c: {
+        lifecycle: "archived",
+        archiveReason: "schedule",
+        indexBytes: 0,
+        lastActivityAt: daysAgo(90),
+      },
+      want: [],
+    },
+    {
+      name: "archived while missing, still missing: no restore",
+      c: gone(60, { lifecycle: "archived", archiveReason: "folder-missing", indexBytes: 0 }),
+      want: [],
+    },
+    {
+      name: "folder back but busy: nothing yet",
+      c: { lifecycle: "archived", archiveReason: "folder-missing", busy: true, indexBytes: 0 },
+      want: [],
+    },
+  ];
+
+  it.each(rows)("$name", ({ c, policy, want }) => {
+    expect(full(plan([cand("p", c)], policy).actions)).toEqual(want);
+  });
+
+  it("idle rules stay listed in suggest; a missing archive is automatic next to them", () => {
+    const p = plan([
+      cand("old", { lastActivityAt: daysAgo(40), indexBytes: 1_000 }),
+      cand("gone", { ...gone(120), lastActivityAt: daysAgo(50), indexBytes: 2_000 }),
+    ]);
+    expect(full(p.actions)).toEqual([
+      "archive:gone:folder-missing:auto",
+      "archive:old:idle:listed",
+    ]);
+    expect(p.actions[0]?.missingMinutes).toBe(120);
+    expect(p.actions[1]?.missingMinutes).toBeNull();
+  });
+
+  it("a purge frees the whole index share; a restore comes before sleeps", () => {
+    const p = plan(
+      [
+        cand("drop", { ...gone(120), indexBytes: 5_000 }),
+        cand("back", { lifecycle: "archived", archiveReason: "folder-missing", indexBytes: 0 }),
+        cand("idle", { lastActivityAt: daysAgo(8) }),
+      ],
+      { missingFolder: "purge" },
+      10_000,
+    );
+    expect(full(p.actions)).toEqual([
+      "restore:back:folder-returned:auto",
+      "sleep:idle:idle:listed",
+      "purge:drop:folder-missing:auto",
+    ]);
+    expect(p.projectedBytes).toBe(5_000);
+  });
+
+  it("missingOutlookOf says what happens and when", () => {
+    const at = (m: number): string => new Date(NOW.getTime() + m * 60_000).toISOString();
+    const base = { missing: true, pinned: false, lifecycle: "awake" as const, hasData: true };
+    const policy = { ...POLICY };
+    expect(missingOutlookOf({ ...base, missingSince: minsAgo(17) }, policy, NOW)).toEqual({
+      verb: "archive",
+      reason: "folder-missing",
+      at: at(43),
+    });
+    expect(
+      missingOutlookOf({ ...base, lifecycle: "archived", missingSince: minsAgo(60) }, policy, NOW),
+    ).toEqual({ verb: "purge", reason: "missing-retention", at: at(30 * 24 * 60 - 60) });
+    expect(
+      missingOutlookOf(
+        { ...base, missingSince: null },
+        { ...policy, missingFolder: "suggest" },
+        NOW,
+      ),
+    ).toEqual({ verb: "archive", reason: "folder-missing", at: null });
+    expect(missingOutlookOf({ ...base, missingSince: null }, { ...policy, mode: "off" }, NOW)).toBe(
+      null,
+    );
+    expect(missingOutlookOf({ ...base, pinned: true, missingSince: null }, policy, NOW)).toBe(null);
+    expect(
+      missingOutlookOf(
+        { ...base, lifecycle: "archived", missingSince: null },
+        { ...policy, missingPurgeAfterDays: 0 },
+        NOW,
+      ),
+    ).toBe(null);
   });
 });
 
@@ -515,6 +747,11 @@ function rng(seed: number): () => number {
  */
 function rejection(a: PlannedAction, c: PlanCandidate): string | null {
   if (c.busy) return "busy";
+  // #616: sleeping, waking or restoring a missing folder frees or brings nothing.
+  if (c.missing && a.verb !== "archive" && a.verb !== "purge") return "missing";
+  // #616: purge takes any state; restore needs an archive.
+  if (a.verb === "purge") return null;
+  if (a.verb === "restore") return c.lifecycle === "archived" ? null : "wrong_state";
   if (a.verb === "sleep") {
     if (!c.optedIn) return "not_activated";
     if (c.lifecycle !== "awake") return "wrong_state";
@@ -553,6 +790,10 @@ describe("planLifecycle: property", () => {
           hasData: r() < 0.8,
           indexBytes: lifecycle === "archived" ? 0 : Math.floor(r() * 50 * BYTES_PER_MB),
           changedOnDisk: lifecycle === "sleeping" && r() < 0.3,
+          missing: r() < 0.25,
+          missingSince: r() < 0.9 ? ago(Math.floor(r() * 40 * DAY_MS)) : null,
+          archiveReason:
+            lifecycle === "archived" ? pick([null, "folder-missing", "schedule", "user"]) : null,
         });
       });
       const policy: LifecyclePolicy = {
@@ -560,6 +801,9 @@ describe("planLifecycle: property", () => {
         sleepAfterDays: pick([0, 1, 3, 7, 14]),
         archiveAfterDays: pick([0, 1, 3, 7, 30]),
         diskBudgetMb: pick([0, 1, 50, 200]),
+        missingFolder: pick(["archive", "purge", "suggest", "ignore"] as const),
+        missingGraceMinutes: pick([0, 30, 60, 1440]),
+        missingPurgeAfterDays: pick([0, 1, 30]),
       };
       const p = planLifecycle({
         now: NOW,
@@ -576,8 +820,32 @@ describe("planLifecycle: property", () => {
         expect(c, ctx).toBeDefined();
         if (c === undefined) continue;
         expect(c.busy, ctx).toBe(false);
-        if (a.verb !== "wake") expect(c.pinned, ctx).toBe(false);
+        if (a.verb !== "wake" && a.verb !== "restore") expect(c.pinned, ctx).toBe(false);
         expect(rejection(a, c), `${ctx} ${a.verb} ${a.projectName}`).toBeNull();
+        // #616: the missing-folder actions, and only they, are automatic.
+        const missingAction =
+          a.reason === "folder-missing" ||
+          a.reason === "missing-retention" ||
+          a.reason === "folder-returned";
+        const acting = policy.missingFolder === "archive" || policy.missingFolder === "purge";
+        expect(a.automatic, ctx).toBe(missingAction && acting);
+        if (a.reason === "folder-missing" || a.reason === "missing-retention") {
+          expect(c.missing, ctx).toBe(true);
+          expect(policy.missingFolder, ctx).not.toBe("ignore");
+          const missingMs =
+            c.missingSince === null ? 0 : NOW.getTime() - Date.parse(c.missingSince);
+          if (a.automatic && a.reason === "folder-missing") {
+            expect(missingMs, ctx).toBeGreaterThanOrEqual(policy.missingGraceMinutes * 60_000);
+          }
+          if (a.reason === "missing-retention") {
+            expect(policy.missingPurgeAfterDays, ctx).toBeGreaterThan(0);
+            expect(missingMs, ctx).toBeGreaterThanOrEqual(policy.missingPurgeAfterDays * DAY_MS);
+          }
+        }
+        if (a.reason === "folder-returned") {
+          expect(c.missing, ctx).toBe(false);
+          expect(c.archiveReason, ctx).toBe("folder-missing");
+        }
       }
       if (p.budgetBytes !== null) {
         expect(p.overBudget, ctx).toBe(p.projectedBytes > p.budgetBytes);

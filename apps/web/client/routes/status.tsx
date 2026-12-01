@@ -22,6 +22,7 @@ import { useCallback, useMemo, useState } from "react";
 import { AsyncBoundary } from "../components/async-boundary";
 import { FlowChart, type FlowProject } from "../components/flow-chart";
 import { Icon } from "../components/icon";
+import { IndexCleanup } from "../components/index-cleanup";
 import { useLiveRefreshData, useLiveRefreshEvent } from "../components/live-refresh";
 import { SectionNav } from "../components/section-nav";
 import { api } from "../lib/api";
@@ -110,6 +111,8 @@ export function StatusPage() {
               indexSizeBytes={status.runtime.indexSizeBytes}
               daemonRunning={daemon.running}
             />
+            {/* #616: missing folders, pending suggestions, reclaim. */}
+            <IndexCleanup variant="dashboard" onChanged={onRefresh} />
             <DaemonCard status={status} baseUrl={baseUrl} />
             <CoverageGauge
               percent={coveragePct}

@@ -59,6 +59,8 @@ export interface ArchiveStepDeps {
   readonly clock: () => Date;
   readonly log: (line: string) => void;
   readonly freeBytes: (dir: string) => number;
+  /** #616: a fallback re-index needs the project's folder. */
+  readonly rootExists: (path: string) => boolean;
   readonly afterStep: (verb: LifecycleVerb, step: string) => void;
 }
 
@@ -190,7 +192,7 @@ export class ArchiveSteps {
 
   // ---- archive ----------------------------------------------------------
 
-  async archive(id: ProjectId): Promise<ArchiveOutcome> {
+  async archive(id: ProjectId, reason: string | null = null): Promise<ArchiveOutcome> {
     const { state, vectors, identity, paths, watchers } = this.deps;
     // A0: re-read under the mutex; the row may have changed while queued.
     const rec = this.checkArchivable(id);
@@ -288,7 +290,10 @@ export class ArchiveSteps {
 
     try {
       // A6: commit point.
-      state.commitArchive(id, this.deps.clock(), archiveBytes);
+      // #616: a root missing at commit time makes the reason folder-missing,
+      // so the folder coming back restores it (an idle archive does not).
+      const why = this.deps.rootExists(rec.root) ? reason : "folder-missing";
+      state.commitArchive(id, this.deps.clock(), archiveBytes, why);
       this.step("archive", "A6");
       const warnings: string[] = [];
       try {
@@ -483,6 +488,10 @@ export class ArchiveSteps {
    * R8 fallback: discard the archive, mark the project awake with a
    * pending rebuild (so an interrupted re-index resumes at boot), and let
    * the caller's reconcile index every file from disk.
+   *
+   * #616: with the folder missing there is nothing to re-index from, so
+   * an archive that still exists is kept and the restore refused
+   * (`wrong_state`) instead of discarding the only copy of the index.
    */
   private async fallback(
     rec: ProjectRecord,
@@ -491,6 +500,16 @@ export class ArchiveSteps {
   ): Promise<RestoreOutcome> {
     const { state, vectors, paths } = this.deps;
     const files = archivePathsFor(paths, rec.id);
+    if (!this.deps.rootExists(rec.root)) {
+      if (reason !== "missing") {
+        await this.rollbackRestore(rec.id);
+        throw new LifecycleError(
+          "wrong_state",
+          `the archive of ${rec.name} cannot be restored (${reason}: ${message}) and its folder is missing, so there is nothing to re-index from; the archive is kept`,
+        );
+      }
+      return this.unrecoverable(rec, message);
+    }
     state.archive.detachArchive();
     rmSync(files.payloadTmp, { force: true });
     await vectors.deleteProjectChunks(rec.id);
@@ -504,6 +523,32 @@ export class ArchiveSteps {
       record: rec,
       fallback: reason,
       warnings: [`archive not used (${reason}): ${message}; re-indexing from disk`],
+    };
+  }
+
+  /**
+   * #616: archive file and project folder both gone. Nothing can come
+   * back, so the project ends awake and empty with no op and no pending
+   * rebuild (a pending rebuild would keep it busy for the planner
+   * forever, with no folder to rebuild from).
+   */
+  private async unrecoverable(rec: ProjectRecord, message: string): Promise<RestoreOutcome> {
+    const { state, vectors, paths } = this.deps;
+    const files = archivePathsFor(paths, rec.id);
+    state.archive.detachArchive();
+    rmSync(files.payloadTmp, { force: true });
+    await vectors.deleteProjectChunks(rec.id);
+    state.purgeProjectContents(rec.id);
+    state.discardArchiveState(rec.id, this.deps.clock());
+    this.deps.log(
+      `[loctx lifecycle] ${rec.name}: archive and folder both missing; nothing was recoverable`,
+    );
+    return {
+      record: rec,
+      fallback: "missing",
+      warnings: [
+        `nothing was recoverable: ${message} and the project folder is missing; the project is empty, purge it to remove the record`,
+      ],
     };
   }
 

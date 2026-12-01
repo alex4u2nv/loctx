@@ -312,6 +312,47 @@ describe("loctx CLI: lifecycle verbs without a daemon (#596)", () => {
     );
     expect(lifecycleJson().policy.mode).toBe("suggest");
   });
+
+  it("a project whose folder is gone is listed with a marker and when it will be archived (#616)", () => {
+    expect(runCli(["index", ctx.project]).status).toBe(0);
+    rmSync(ctx.project, { recursive: true, force: true });
+
+    // Default policy: missing_folder archive after 60 minutes. No daemon
+    // tick has stamped the folder yet, so the grace counts from now.
+    const r = runCli(["lifecycle"]);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toMatch(
+      /demo \(folder missing\)\s+awake\s+\d+ d\s+archive in (59|60) min \(folder-missing\)/,
+    );
+    expect(r.stdout).toContain("missing folders: archive after 60 min, purge after 30 d");
+    expect(lifecycleJson().projects).toEqual([
+      expect.objectContaining({
+        name: "demo",
+        missing: true,
+        state: "awake",
+        suggestion: null,
+        outlook: expect.objectContaining({ verb: "archive", reason: "folder-missing" }),
+      }),
+    ]);
+
+    // missing_folder: suggest lists it at once.
+    writeRootsConfig("lifecycle:\n  missing_folder: suggest\n");
+    expect(lifecycleJson().projects[0]).toMatchObject({
+      suggestion: { verb: "archive", reason: "folder-missing" },
+      outlook: { verb: "archive", reason: "folder-missing", at: null },
+    });
+
+    // The gone path still names the recorded project (no marker walk).
+    const pinned = runCli(["pin", ctx.project]);
+    expect(pinned.status).toBe(0);
+    expect(pinned.stderr).toContain("demo: pinned");
+    // Pinned: no suggestion, no outlook.
+    expect(lifecycleJson().projects[0]).toMatchObject({
+      pinned: true,
+      suggestion: null,
+      outlook: null,
+    });
+  });
 });
 
 describe("loctx CLI: lifecycle verbs against a daemon (#596)", () => {
@@ -330,9 +371,9 @@ describe("loctx CLI: lifecycle verbs against a daemon (#596)", () => {
     });
   }, 30_000);
 
-  async function startDaemon(): Promise<void> {
+  async function startDaemon(extraYaml = "", extraEnv: Record<string, string> = {}): Promise<void> {
     const port = 34000 + Math.floor(Math.random() * 1000);
-    writeRootsConfig(`daemon:\n  port: ${port}\n  hostname: localhost\n`);
+    writeRootsConfig(`daemon:\n  port: ${port}\n  hostname: localhost\n${extraYaml}`);
     daemon = spawn(process.execPath, [CLI_PATH, "start", "--no-watch"], {
       cwd: ctx.workspace,
       env: {
@@ -340,6 +381,7 @@ describe("loctx CLI: lifecycle verbs against a daemon (#596)", () => {
         LOCTX_DATA_DIR: ctx.data,
         LOCTX_CONFIG_DIR: ctx.cfg,
         LOCTX_EMBEDDING_PROVIDER: "fake",
+        ...extraEnv,
       },
       stdio: "ignore",
     });
@@ -410,6 +452,87 @@ describe("loctx CLI: lifecycle verbs against a daemon (#596)", () => {
       await new Promise((r) => setTimeout(r, 200));
     }
     expect(lifecycleJson().projects[0]?.state).toBe("awake");
+  }, 90_000);
+
+  it("archive and restore a project whose folder is gone; restore skips the reconcile (#616)", async () => {
+    expect(runCli(["index", ctx.project]).status).toBe(0);
+    const before = runCli(["search", "authentication", "--path", ctx.project]);
+    expect(before.stdout).toContain("src/auth.ts");
+    rmSync(ctx.project, { recursive: true, force: true });
+    await startDaemon();
+
+    expect(lifecycleJson().projects).toEqual([
+      expect.objectContaining({
+        name: "demo",
+        missing: true,
+        outlook: expect.objectContaining({ verb: "archive", reason: "folder-missing" }),
+      }),
+    ]);
+    const archived = runCli(["archive", ctx.project, "--timeout", "600"]);
+    expect(archived.status).toBe(0);
+    expect(archived.stderr).toMatch(/\[loctx archive\] demo: awake → archived/);
+
+    const restored = runCli(["restore", ctx.project, "--timeout", "600"]);
+    expect(restored.status).toBe(0);
+    expect(restored.stderr).toMatch(/\[loctx restore\] demo: archived → awake \(\d+\.\ds\)\./);
+    expect(restored.stderr).toContain(
+      "[loctx restore] warning: folder missing: watcher, reconcile and analyzer backfill skipped",
+    );
+    const after = runCli(["search", "authentication", "--path", ctx.project]);
+    expect(after.status).toBe(0);
+    expect(after.stdout).toContain("src/auth.ts");
+  }, 90_000);
+
+  /** A second indexed project next to `demo`. */
+  function second(name: string): string {
+    const root = join(ctx.workspace, name);
+    mkdirSync(join(root, ".git"), { recursive: true });
+    writeFileSync(join(root, "notes.md"), `# ${name}\n\nWharf ledger for ${name}.\n`, "utf-8");
+    expect(runCli(["index", root]).status).toBe(0);
+    return root;
+  }
+
+  it("archive --missing then purge --missing: one request each, a summary line, pinned skipped (#616)", async () => {
+    expect(runCli(["index", ctx.project]).status).toBe(0);
+    const other = second("other");
+    const keep = second("keep");
+    expect(runCli(["pin", keep]).status).toBe(0);
+    for (const root of [ctx.project, other, keep]) rmSync(root, { recursive: true, force: true });
+    await startDaemon();
+
+    const archived = runCli(["archive", "--missing", "--timeout", "600"]);
+    expect(archived.status).toBe(0);
+    expect(archived.stderr).toMatch(
+      /\[loctx archive\] archived 2 of 2 project\(s\) whose folder is missing: .+ of index into .+ of archives \(\d+\.\ds\); skipped pinned: keep\./,
+    );
+    const states = Object.fromEntries(lifecycleJson().projects.map((p) => [p.name, p.state]));
+    expect(states).toEqual({ demo: "archived", other: "archived", keep: "awake" });
+
+    expect(runCli(["purge", "--missing"]).status).not.toBe(0); // needs --force
+    const purged = runCli(["purge", "--missing", "--force", "--timeout", "600"]);
+    expect(purged.status).toBe(0);
+    expect(purged.stderr).toMatch(
+      /\[loctx purge\] purged 2 of 2 project\(s\) whose folder is missing: .+ freed \(\d+\.\ds\); skipped pinned: keep\./,
+    );
+    expect(lifecycleJson().projects.map((p) => p.name)).toEqual(["keep"]);
+  }, 90_000);
+
+  it("missing_folder archive with grace 0 archives on the boot tick, no manual call (#616)", async () => {
+    expect(runCli(["index", ctx.project]).status).toBe(0);
+    rmSync(ctx.project, { recursive: true, force: true });
+    await startDaemon("lifecycle:\n  missing_grace_minutes: 0\n", {
+      LOCTX_LIFECYCLE_TICK_MS: "500",
+    });
+    const deadline = Date.now() + 20_000;
+    while (lifecycleJson().projects[0]?.state !== "archived" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    expect(lifecycleJson().projects[0]).toMatchObject({
+      name: "demo",
+      state: "archived",
+      op: null,
+      outlook: expect.objectContaining({ verb: "purge", reason: "missing-retention" }),
+    });
   }, 90_000);
 });
 

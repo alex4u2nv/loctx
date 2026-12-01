@@ -18,6 +18,19 @@ export type LifecycleVerbView = "sleep" | "wake" | "archive" | "restore";
 
 export type LifecycleModeView = "off" | "suggest" | "auto";
 
+/** Mirrors core's `PlanReason` (#595; `folder-missing` #616). */
+export type PlanReasonView =
+  | "idle"
+  | "idle-inactive"
+  | "budget"
+  | "changed-on-disk"
+  | "folder-missing"
+  | "folder-returned"
+  | "missing-retention";
+
+/** Mirrors core's `PlanVerb` (#595; restore and purge #616). */
+export type PlanVerbView = "wake" | "sleep" | "archive" | "restore" | "purge";
+
 /** What the lifecycle system has recorded for a project (#592; #596 extends it). */
 export interface ProjectLifecycleView {
   readonly state: LifecycleState;
@@ -39,8 +52,8 @@ export interface ProjectLifecycleView {
   } | null;
   /** The scheduler's planned action for this project, while it still applies. */
   readonly suggestion: {
-    readonly verb: "wake" | "sleep" | "archive";
-    readonly reason: "idle" | "idle-inactive" | "budget" | "changed-on-disk";
+    readonly verb: PlanVerbView;
+    readonly reason: PlanReasonView;
     readonly idleDays: number;
   } | null;
   /** Outcome of the last transition since the daemon started; null before one. */
@@ -82,6 +95,10 @@ export interface LifecycleSummary {
   /** True when the plan stays over budget after every archive it could plan. */
   readonly overBudget: boolean;
   readonly planComputedAt: string | null;
+  /** #616: the missing-folder policy. */
+  readonly missingFolder: MissingFolderView;
+  readonly missingGraceMinutes: number;
+  readonly missingPurgeAfterDays: number;
 }
 
 /** Structural copy of core's `LifecyclePlan` (#595). */
@@ -89,12 +106,14 @@ export interface LifecyclePlanView {
   readonly computedAt: string;
   readonly mode: LifecycleModeView;
   readonly actions: ReadonlyArray<{
-    readonly verb: "wake" | "sleep" | "archive";
+    readonly verb: PlanVerbView;
     readonly projectId: string;
     readonly projectName: string;
-    readonly reason: "idle" | "idle-inactive" | "budget" | "changed-on-disk";
+    readonly reason: PlanReasonView;
     readonly idleDays: number;
     readonly freesBytes: number;
+    /** #616: a missing-folder action the daemon runs on its own (suggest and auto). */
+    readonly automatic: boolean;
   }>;
   readonly footprintBytes: number;
   readonly budgetBytes: number | null;
@@ -111,6 +130,93 @@ export interface LifecyclePayload {
     readonly op: LifecycleOpView;
     readonly startedAt: string;
   }>;
+}
+
+/** #616: missing-folder policy, mirrors core's `MissingFolderPolicy`. */
+export type MissingFolderView = "archive" | "purge" | "suggest" | "ignore";
+
+/** `POST /api/projects/bulk` body (#616): archive or purge several projects in one request. */
+export interface LifecycleBulkRequest {
+  readonly verb: "archive" | "purge";
+  /** Project roots; ignored when `missing` is true. */
+  readonly paths?: ReadonlyArray<string>;
+  /** Every recorded project whose folder is missing (archive: those with live data). */
+  readonly missing?: boolean;
+}
+
+/** One project of a bulk request: accepted (queued) or why not. */
+export interface LifecycleBulkItem {
+  readonly root: string;
+  readonly id: string | null;
+  readonly name: string | null;
+  readonly accepted: boolean;
+  /** A lifecycle error code, `pinned` for a skipped pinned project, or `forbidden` outside the roots. */
+  readonly error: string | null;
+  readonly detail: string | null;
+  /** Live index bytes (archive) or index plus archive bytes (purge) the project holds. */
+  readonly bytes: number;
+}
+
+/** `202` body of `POST /api/projects/bulk`. */
+export interface LifecycleBulkResponse {
+  readonly verb: "archive" | "purge";
+  readonly acceptedAt: string;
+  readonly results: ReadonlyArray<LifecycleBulkItem>;
+}
+
+/** A project whose folder is missing, as the cleanup panel lists it (#616). */
+export interface CleanupMissingRow {
+  readonly id: string;
+  readonly name: string;
+  readonly root: string;
+  readonly state: LifecycleState;
+  readonly op: LifecycleOpView | null;
+  readonly pinned: boolean;
+  /** Live index share, or the archive's size once archived. */
+  readonly bytes: number;
+  readonly missingSince: string | null;
+  /** What the policy will do and when; `at` null = suggested, not automatic. */
+  readonly outlook: {
+    readonly verb: "archive" | "purge";
+    readonly reason: PlanReasonView;
+    readonly at: string | null;
+  } | null;
+  /** The last failed lifecycle op on it since the daemon started, else null. */
+  readonly lastError: string | null;
+}
+
+/** A pending lifecycle suggestion other than a missing folder (#616 cleanup panel). */
+export interface CleanupSuggestion {
+  readonly verb: PlanVerbView;
+  readonly reason: PlanReasonView;
+  readonly idleDays: number;
+  readonly freesBytes: number;
+  readonly project: { readonly id: string; readonly name: string; readonly root: string };
+}
+
+/** `GET /api/lifecycle/cleanup` (#616): what the dashboard and /projects cleanup panel render. */
+export interface CleanupPayload {
+  readonly policy: {
+    readonly mode: LifecycleModeView;
+    readonly missingFolder: MissingFolderView;
+    readonly missingGraceMinutes: number;
+    readonly missingPurgeAfterDays: number;
+  };
+  readonly missing: ReadonlyArray<CleanupMissingRow>;
+  readonly suggestions: ReadonlyArray<CleanupSuggestion>;
+  readonly indexBytes: number;
+  readonly archiveBytes: number;
+  /** Index bytes held by missing projects that are not archived yet. */
+  readonly reclaimableBytes: number;
+  readonly footprintBytes: number;
+  readonly budgetBytes: number | null;
+  readonly overBudget: boolean;
+  readonly maintenance: {
+    readonly running: boolean;
+    readonly lastRunAt: string | null;
+    readonly lastFreedBytes: number | null;
+    readonly reclaimDueAt: string | null;
+  };
 }
 
 /** `202` body of `POST /api/projects/{wake,archive,restore}`. */
@@ -250,7 +356,10 @@ export interface RebuildProgress {
 
 export interface OrphanRow extends ProjectsRow {
   readonly reason: string;
+  /** False when the recorded root is gone: the "folder missing" marker (#616). */
   readonly rootExists: boolean;
+  /** `projects.active` of the record (#616): an orphan may have been deactivated first. */
+  readonly optedIn: boolean;
 }
 
 /**

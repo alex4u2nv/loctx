@@ -23,7 +23,12 @@ import { Hono } from "hono";
 import { beforeEach, describe, expect, it } from "vitest";
 import { mountProjectLifecycle } from "../../../server/api/project-lifecycle.js";
 import { registerErrorBoundary } from "../../../server/lib/http-errors.js";
-import type { LifecycleAccepted, LifecyclePayload } from "../../../shared/contracts.js";
+import type {
+  CleanupPayload,
+  LifecycleAccepted,
+  LifecycleBulkResponse,
+  LifecyclePayload,
+} from "../../../shared/contracts.js";
 import { fakeConfig, fakeRuntime, postJson, recordingActivity } from "../helpers/harness.js";
 
 let root: string;
@@ -316,6 +321,9 @@ describe("GET /api/lifecycle and POST /api/lifecycle/plan", () => {
       budgetBytes: null,
       overBudget: false,
       planComputedAt: PLAN.computedAt,
+      missingFolder: "archive",
+      missingGraceMinutes: 60,
+      missingPurgeAfterDays: 30,
     });
     expect(body.plan?.actions).toEqual([
       {
@@ -342,5 +350,184 @@ describe("GET /api/lifecycle and POST /api/lifecycle/plan", () => {
 
   it("plan without a scheduler is 503", async () => {
     expect((await postJson(appFor(), "/api/lifecycle/plan", {})).status).toBe(503);
+  });
+});
+
+// ---- #616: bulk archive / purge and the cleanup panel -------------------
+
+describe("POST /api/projects/bulk and GET /api/lifecycle/cleanup (#616)", () => {
+  /** Three recorded projects whose folders are gone (one pinned, one archived) plus a present one. */
+  function world() {
+    const rec = (name: string, over: Partial<ProjectRecord> = {}): ProjectRecord => {
+      const p = makeProject(join(root, name));
+      return {
+        ...p,
+        lastIndexedAt: null,
+        lastReconciledAt: null,
+        active: true,
+        lifecycle: "awake",
+        lifecycleChangedAt: null,
+        pinned: false,
+        lastActivityAt: null,
+        lifecycleOp: null,
+        archiveBytes: null,
+        rebuildPendingAt: null,
+        missingSince: "2026-11-28T09:00:00.000Z",
+        archiveReason: null,
+        ...over,
+      } as ProjectRecord;
+    };
+    const records = [
+      rec("gone-a"),
+      rec("gone-b"),
+      rec("gone-pinned", { pinned: true }),
+      rec("gone-archived", {
+        lifecycle: "archived",
+        archiveBytes: 500,
+        archiveReason: "folder-missing",
+      }),
+      { ...rec("demo"), root: demoRoot, id: demoId, missingSince: null } as ProjectRecord,
+    ];
+    const byId = new Map(records.map((r) => [r.id as string, r]));
+    const chunks = new Map(
+      records.map((r, i) => [r.id, r.lifecycle === "archived" ? 0 : 10 * (i + 1)]),
+    );
+    const runtime = fakeRuntime({
+      state: {
+        listProjects: () => records,
+        getProjectRecord: (id: string) => byId.get(id) ?? null,
+        chunkCountsByProject: () => chunks,
+        fileStatsByProject: () =>
+          new Map(records.map((r) => [r.id, { files: 3, errors: 0, lastIndexed: null }])),
+      } as never,
+    });
+    return { records, runtime, ids: Object.fromEntries(records.map((r) => [r.name, r.id])) };
+  }
+
+  function bulkLifecycle() {
+    const calls: string[] = [];
+    const busy = new Set<string>();
+    const service = {
+      ...fakeLifecycle(calls).service,
+      preflight: (id: string, verb: LifecycleVerb) => {
+        calls.push(`preflight:${verb}:${id}`);
+        if (busy.has(id)) throw new LifecycleError("busy", "archiving already in flight");
+      },
+      archive: async (id: string, opts: { reason: string }) => {
+        calls.push(`archive:${id}:${opts.reason}`);
+        return { ...RESULT, verb: "archive", projectId: id };
+      },
+      preflightPurge: (id: string) => {
+        if (busy.has(id)) throw new LifecycleError("busy", "purge already in flight");
+      },
+      purge: async (id: string, opts: { reason: string }) => {
+        calls.push(`purge:${id}:${opts.reason}`);
+        return { projectId: id, projectName: "x", files: 0, chunks: 0, archiveBytes: null };
+      },
+      lastPurgeError: () => null,
+      inflight: () => [],
+    } as unknown as ProjectLifecycle;
+    return { service, calls, busy };
+  }
+
+  it("archive by paths: accepted, pinned skipped and named, unknown and forbidden refused", async () => {
+    const { runtime, records, ids } = world();
+    const { service, calls } = bulkLifecycle();
+    const app = appFor({ lifecycle: service, runtime });
+    const paths = [
+      records[0]?.root,
+      records[2]?.root,
+      join(root, "never-recorded"),
+      "/etc/passwd-outside-roots",
+    ];
+    const res = await postJson(app, "/api/projects/bulk", { verb: "archive", paths });
+    expect(res.status).toBe(202);
+    const body = res.body as LifecycleBulkResponse;
+    expect(body.verb).toBe("archive");
+    expect(body.results.map((r) => [r.name, r.accepted, r.error])).toEqual([
+      ["gone-a", true, null],
+      ["gone-pinned", false, "pinned"],
+      [null, false, "not_found"],
+      [null, false, "forbidden"],
+    ]);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(calls.filter((c) => c.startsWith("archive:"))).toEqual([
+      `archive:${ids["gone-a"]}:user`,
+    ]);
+  });
+
+  it("missing: true picks every missing folder (archive: live ones only; purge: all) and reports busy", async () => {
+    const { runtime, ids } = world();
+    const { service, calls, busy } = bulkLifecycle();
+    busy.add(ids["gone-b"] as string);
+    const app = appFor({ lifecycle: service, runtime });
+
+    const archived = (await postJson(app, "/api/projects/bulk", { verb: "archive", missing: true }))
+      .body as LifecycleBulkResponse;
+    expect(archived.results.map((r) => [r.name, r.accepted, r.error])).toEqual([
+      ["gone-a", true, null],
+      ["gone-b", false, "busy"],
+      ["gone-pinned", false, "pinned"],
+    ]);
+
+    const purged = (await postJson(app, "/api/projects/bulk", { verb: "purge", missing: true }))
+      .body as LifecycleBulkResponse;
+    expect(purged.results.map((r) => [r.name, r.accepted, r.error])).toEqual([
+      ["gone-a", true, null],
+      ["gone-b", false, "busy"],
+      ["gone-pinned", false, "pinned"],
+      ["gone-archived", true, null],
+    ]);
+    // The archived project's archive counts toward the bytes a purge frees.
+    expect(purged.results[3]?.bytes).toBe(500);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(calls.filter((c) => c.startsWith("purge:")).sort()).toEqual(
+      [`purge:${ids["gone-a"]}:user`, `purge:${ids["gone-archived"]}:user`].sort(),
+    );
+  });
+
+  it("rejects a bad verb or body; 503 without a lifecycle service", async () => {
+    const { runtime } = world();
+    const app = appFor({ lifecycle: bulkLifecycle().service, runtime });
+    expect(
+      (await postJson(app, "/api/projects/bulk", { verb: "sleep", missing: true })).status,
+    ).toBe(400);
+    expect((await postJson(app, "/api/projects/bulk", { verb: "archive" })).status).toBe(400);
+    expect(
+      (
+        await postJson(appFor({ runtime }), "/api/projects/bulk", {
+          verb: "archive",
+          missing: true,
+        })
+      ).status,
+    ).toBe(503);
+  });
+
+  it("cleanup lists missing folders with their outlook and bytes; present projects are not listed", async () => {
+    const { runtime } = world();
+    const app = appFor({ lifecycle: bulkLifecycle().service, runtime });
+    const res = await app.request("/api/lifecycle/cleanup");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as CleanupPayload;
+    expect(body.policy).toEqual({
+      mode: "suggest",
+      missingFolder: "archive",
+      missingGraceMinutes: 60,
+      missingPurgeAfterDays: 30,
+    });
+    expect(body.missing.map((m) => [m.name, m.state, m.outlook?.verb ?? null])).toEqual([
+      ["gone-a", "awake", "archive"],
+      ["gone-b", "awake", "archive"],
+      ["gone-pinned", "awake", null],
+      ["gone-archived", "archived", "purge"],
+    ]);
+    expect(body.missing.find((m) => m.name === "gone-a")?.outlook?.at).toBe(
+      "2026-11-28T10:00:00.000Z",
+    );
+    expect(body.missing.find((m) => m.name === "gone-archived")?.bytes).toBe(500);
+    expect(body.reclaimableBytes).toBe(
+      body.missing.filter((m) => m.state !== "archived").reduce((s, m) => s + m.bytes, 0),
+    );
+    expect(body.maintenance.reclaimDueAt).toBeNull();
   });
 });

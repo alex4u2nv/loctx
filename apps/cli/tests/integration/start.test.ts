@@ -437,9 +437,11 @@ describe("loctx start lifecycle mode hot reload (#595 R14)", () => {
     expect(d.stderr()).not.toMatch(/\[loctx lifecycle\]/);
     await writeConfig({ "lifecycle.mode": "suggest" });
     await waitForLog(d, /\[loctx lifecycle\] suggest: sleep idle/);
-    expect(d.stderr()).not.toMatch(/\[loctx lifecycle\] sleep idle: ok/);
+    // The transition line is ProjectLifecycle's (#616): name, states, duration, reason.
+    const slept = /\[loctx lifecycle\] sleep idle: awake → sleeping in \d+\.\ds \(schedule\)/;
+    expect(d.stderr()).not.toMatch(slept);
     await writeConfig({ "lifecycle.mode": "auto" });
-    await waitForLog(d, /\[loctx lifecycle\] sleep idle: ok/);
+    await waitForLog(d, slept);
     const res = await fetch(`http://localhost:${d.port}/api/projects`);
     expect(await res.text()).toContain('"state":"sleeping"');
   }, 30_000);

@@ -15,6 +15,7 @@ import { ConnectEditorModal } from "../components/connect-editor-modal";
 import { type Column, DataTable } from "../components/data-table";
 import { Icon, type IconName } from "../components/icon";
 import { IconButton } from "../components/icon-button";
+import { IndexCleanup } from "../components/index-cleanup";
 import { useLiveRefreshEvent } from "../components/live-refresh";
 import { type OverflowItem, OverflowMenu } from "../components/overflow-menu";
 import { type NavSection, SectionNav } from "../components/section-nav";
@@ -34,7 +35,6 @@ import {
   confirmArchive,
   type LifecycleHandlers,
   LifecyclePolicyLine,
-  LifecycleSuggestions,
   type LifecycleTarget,
   lifecycleMenuItems,
   PinMark,
@@ -198,9 +198,11 @@ export function ProjectsPage() {
   // one, skipped while the tab is hidden (same guard as the status poll).
   const lifecycleBusy = useMemo(
     () =>
-      [...(fetched.data?.active ?? []), ...(fetched.data?.inactive ?? [])].some(
-        (r) => r.lifecycle !== null && r.lifecycle.op !== null,
-      ),
+      [
+        ...(fetched.data?.active ?? []),
+        ...(fetched.data?.inactive ?? []),
+        ...(fetched.data?.orphaned ?? []),
+      ].some((r) => r.lifecycle !== null && r.lifecycle.op !== null),
     [fetched.data],
   );
   useEffect(() => {
@@ -221,7 +223,12 @@ export function ProjectsPage() {
     }),
     [handlers, lifecycleHandlers],
   );
-  const orphanActions = useMemo(() => ({ purge: handlers.purge }), [handlers]);
+  // Orphans keep purge and get the lifecycle items (#616): archiving a
+  // project whose folder is gone frees most of its index.
+  const orphanActions = useMemo(
+    () => ({ purge: handlers.purge, lifecycle: lifecycleHandlers }),
+    [handlers, lifecycleHandlers],
+  );
   // Recomputed only when the projects payload changes, not on every
   // status-poll tick (#457).
   const totals = useMemo(
@@ -290,11 +297,7 @@ export function ProjectsPage() {
             ) : null}
 
             {analyzers !== null ? <AnalyzerActivity queue={analyzers} /> : null}
-            <LifecycleSuggestions
-              summary={data.lifecycle}
-              rows={[...data.active, ...data.inactive]}
-              handlers={lifecycleHandlers}
-            />
+            <IndexCleanup variant="projects" onChanged={fetched.reload} />
 
             <div className="card-stack">
               <div className="card">
@@ -347,8 +350,10 @@ export function ProjectsPage() {
                     Orphaned
                   </p>
                   <p className="summary">
-                    Indexed previously but no longer maintained. <code>purge</code> removes their
-                    data; restoring <code>workspace_roots</code> brings them back as active.
+                    Indexed previously but no longer maintained, still searchable.{" "}
+                    <code>archive</code> keeps the index in one compact file (restore brings it
+                    back, even while the folder is missing); <code>purge</code> removes it. A
+                    returning folder or <code>workspace_roots</code> entry makes them active again.
                   </p>
                   <ProjectsTable
                     rows={data.orphaned}
@@ -427,7 +432,7 @@ interface RowActions {
   readonly purge?: (root: string, name: string) => Promise<void>;
   readonly deactivate?: (root: string, name: string) => Promise<void>;
   readonly connect?: (root: string, name: string) => void;
-  /** Lifecycle transitions (#596); active rows only (orphans are outside the roots). */
+  /** Lifecycle transitions (#596); active and orphaned rows (#616). */
   readonly lifecycle?: LifecycleHandlers;
 }
 
@@ -534,9 +539,14 @@ const ProjectsTable = memo(function ProjectsTable({
       header: "reason",
       cell: (row) => {
         const orphan = "rootExists" in row ? row : null;
-        return orphan !== null ? (
-          <span className={orphan.rootExists === false ? "err" : "warn"}>{orphan.reason}</span>
-        ) : null;
+        if (orphan === null) return null;
+        return orphan.rootExists ? (
+          <span className="warn">{orphan.reason}</span>
+        ) : (
+          <span className="err" data-testid="folder-missing" title={orphan.root}>
+            folder missing
+          </span>
+        );
       },
     });
   }

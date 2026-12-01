@@ -19,7 +19,7 @@
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import type { WorkspaceDiscovery } from "../discovery.js";
-import { inventoryProjects } from "../discovery-inventory.js";
+import { inventoryProjects, isDirectory } from "../discovery-inventory.js";
 import type { Reconciler } from "../indexing/reconciler.js";
 import type { ProjectId } from "../models.js";
 import type { StoragePaths } from "../paths.js";
@@ -33,6 +33,7 @@ import {
   type LifecyclePlan,
   type LifecyclePlanInput,
   type LifecyclePolicy,
+  missingMsOf,
   type PlanCandidate,
   type PlannedAction,
   type PlanReason,
@@ -46,7 +47,10 @@ import type { TransitionReason } from "./types.js";
 export const MAX_ARCHIVES_PER_TICK = 2;
 
 export interface SchedulerDeps {
-  readonly lifecycle: Pick<ProjectLifecycle, "sleep" | "wake" | "archive" | "inflight">;
+  readonly lifecycle: Pick<
+    ProjectLifecycle,
+    "sleep" | "wake" | "archive" | "restore" | "purge" | "inflight"
+  >;
   readonly state: StateStore;
   readonly discovery: WorkspaceDiscovery;
   readonly reconciler: Pick<Reconciler, "status">;
@@ -62,6 +66,8 @@ export interface SchedulerDeps {
   readonly footprintBytes?: (paths: StoragePaths) => number;
   /** Default: vectors + state DB + sidecars; the total split by chunk count. */
   readonly indexBytes?: (paths: StoragePaths) => number;
+  /** #616: the executor's re-check of a missing root. Default: {@link isDirectory}. */
+  readonly rootExists?: (path: string) => boolean;
   readonly log?: (line: string) => void;
 }
 
@@ -109,10 +115,36 @@ function changedOnDisk(rec: ProjectRecord, mtimeMs: (path: string) => number | n
 }
 
 /**
+ * #616: stamp `missing_since` on every recorded project whose root is
+ * not a directory (first sighting only) and clear it where the root is
+ * back. Runs at the start of every tick, the boot tick included, in every
+ * mode, so the grace counts across daemon restarts.
+ */
+export function refreshMissingSince(
+  state: Pick<StateStore, "listProjects" | "setProjectMissing">,
+  rootExists: (path: string) => boolean,
+  now: Date,
+): void {
+  for (const rec of state.listProjects()) {
+    const present = rootExists(rec.root);
+    if (present && rec.missingSince !== null) state.setProjectMissing(rec.id, null);
+    if (!present && rec.missingSince === null) state.setProjectMissing(rec.id, now);
+  }
+}
+
+/** `3h 12m`, `2d 4h`, `5m`: how long a folder has been missing, for log lines. */
+export function formatMissingFor(minutes: number): string {
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 24 * 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  return `${Math.floor(minutes / (24 * 60))}d ${Math.floor((minutes % (24 * 60)) / 60)}h`;
+}
+
+/**
  * Snapshot the workspace for {@link planLifecycle}. Candidates are every
- * opted-in discovered project plus every known, discovered, not-opted-in
- * one; orphaned (no longer discovered) and never-recorded projects are
- * left out (R5).
+ * opted-in discovered project, every known, discovered, not-opted-in
+ * one, and every orphaned (recorded, no longer discovered) one (#616),
+ * flagged `missing` when its root is not an existing directory.
+ * Never-recorded projects are left out (R5).
  */
 export function buildPlanInput(
   deps: Pick<SchedulerDeps, "state" | "discovery" | "reconciler" | "policy" | "paths"> & {
@@ -132,9 +164,17 @@ export function buildPlanInput(
   const indexTotal = (deps.indexBytes ?? indexSizeBytes)(deps.paths);
   const shares = attributeIndexBytes(indexTotal, state.chunkCountsByProject());
 
+  const missing = new Set<ProjectId>(
+    inventory.orphaned.filter((o) => !o.rootExists).map((o) => o.project.id),
+  );
+  // An orphan plans as not opted in whatever `projects.active` says: the
+  // user took it out of the watched set, so it is never slept or woken
+  // (a wake would attach a watcher and reconcile it), only archived.
+  const orphaned = new Set<ProjectId>(inventory.orphaned.map((o) => o.project.id));
   const ids: ProjectId[] = [
     ...inventory.active.map((a) => a.project.id),
     ...inventory.inactive.filter((i) => i.known).map((i) => i.project.id),
+    ...inventory.orphaned.map((o) => o.project.id),
   ];
   const candidates = ids.flatMap((id): PlanCandidate[] => {
     const rec = records.get(id);
@@ -144,7 +184,7 @@ export function buildPlanInput(
       Object.freeze({
         id,
         name: rec.name,
-        optedIn: rec.active,
+        optedIn: rec.active && !orphaned.has(id),
         lifecycle: rec.lifecycle,
         pinned: rec.pinned,
         busy:
@@ -155,8 +195,12 @@ export function buildPlanInput(
         lastActivityAt: rec.lastActivityAt,
         lifecycleChangedAt: rec.lifecycleChangedAt,
         hasData: (fileStats.get(id)?.files ?? 0) > 0,
-        indexBytes: archived ? 0 : (shares.get(id) ?? 0),
-        changedOnDisk: changedOnDisk(rec, mtimeMs),
+        // An archived project holds its archive file: what a purge frees.
+        indexBytes: archived ? (rec.archiveBytes ?? 0) : (shares.get(id) ?? 0),
+        changedOnDisk: !missing.has(id) && changedOnDisk(rec, mtimeMs),
+        missing: missing.has(id),
+        missingSince: rec.missingSince,
+        archiveReason: archived ? rec.archiveReason : null,
       }),
     ];
   });
@@ -177,13 +221,27 @@ const TRANSITION_REASON: Readonly<Record<PlanReason, TransitionReason>> = Object
   "idle-inactive": "schedule",
   budget: "budget",
   "changed-on-disk": "changed-on-disk",
+  "folder-missing": "folder-missing",
+  "folder-returned": "folder-returned",
+  "missing-retention": "folder-missing",
 });
 
 const VERB_RANK: Readonly<Record<PlannedAction["verb"], number>> = Object.freeze({
   wake: 0,
-  sleep: 1,
-  archive: 2,
+  restore: 1,
+  sleep: 2,
+  archive: 3,
+  purge: 4,
 });
+
+/** #616: an action of the missing-folder policy rather than of the idle rules. */
+function isMissingPolicy(a: PlannedAction): boolean {
+  return (
+    a.reason === "folder-missing" ||
+    a.reason === "missing-retention" ||
+    a.reason === "folder-returned"
+  );
+}
 
 function planKey(plan: LifecyclePlan): string {
   return plan.actions.map((a) => `${a.verb}:${a.projectId}`).join(",");
@@ -202,7 +260,7 @@ function formatBytes(n: number): string {
 
 /** `[loctx lifecycle] auto: sleep a, b; archive c (footprint 1.2 GB, budget 1.0 GB)` */
 export function describePlan(plan: LifecyclePlan): string {
-  const groups = (["wake", "sleep", "archive"] as const)
+  const groups = (["wake", "restore", "sleep", "archive", "purge"] as const)
     .map((verb) => {
       const names = plan.actions.filter((a) => a.verb === verb).map((a) => a.projectName);
       return names.length > 0 ? `${verb} ${names.join(", ")}` : null;
@@ -245,12 +303,17 @@ export class LifecycleScheduler {
   }
 
   /**
-   * Plan, store, and (when `execute`, default `mode === "auto"`) run the
-   * plan. Never throws for a failed action; each failure is reported in
-   * `executed`. A throw from measuring the workspace propagates.
+   * Stamp missing folders (#616), plan, store, and (when `execute`) run
+   * the plan. By default a tick executes in `auto` mode, and in `suggest`
+   * mode when the plan holds automatic (missing-folder) actions; it then
+   * runs only those. Never throws for a failed action; each failure is
+   * reported in `executed`. A throw from measuring the workspace
+   * propagates.
    */
   async tick(opts: { readonly execute?: boolean } = {}): Promise<TickReport> {
-    const plan = planLifecycle(buildPlanInput(this.deps, this.clock()));
+    const now = this.clock();
+    refreshMissingSince(this.deps.state, this.deps.rootExists ?? isDirectory, now);
+    const plan = planLifecycle(buildPlanInput(this.deps, now));
     this.plan = plan;
     const key = planKey(plan);
     if (key !== this.lastKey) {
@@ -259,7 +322,7 @@ export class LifecycleScheduler {
     }
 
     const forced = opts.execute !== undefined;
-    const execute = opts.execute ?? plan.mode === "auto";
+    const execute = opts.execute ?? (plan.mode === "auto" || plan.actions.some((a) => a.automatic));
     if (!execute) return this.finish(plan, null, [], [], false);
     if (plan.actions.length === 0) return this.finish(plan, null, [], []);
     if (this.executing) return this.finish(plan, "executing", [], []);
@@ -285,29 +348,52 @@ export class LifecycleScheduler {
     const executed: ExecutedAction[] = [];
     const skipped: PlannedAction[] = [];
     let archives = 0;
+    // The re-check plans orphans as not opted in, like buildPlanInput (#616).
+    const orphaned = new Set<ProjectId>(
+      inventoryProjects(this.deps.discovery, this.deps.state).orphaned.map((o) => o.project.id),
+    );
     for (const action of ordered) {
       if (held && action.verb !== "wake") break;
-      // A hot reload away from auto stops a tick mid-way (R14).
-      if (!forced && this.deps.policy().mode !== "auto") break;
-      if (action.verb === "archive" && archives >= MAX_ARCHIVES_PER_TICK) break;
-      if (!this.stillApplies(action)) {
+      const mode = this.deps.policy().mode;
+      // A hot reload to off stops a tick mid-way (R14); away from auto,
+      // only the automatic missing-folder actions keep running (#616).
+      if (!forced && mode === "off") break;
+      // The missing-folder policy's listed actions (missing_folder: suggest)
+      // are never executed, not even in auto (#616).
+      if (!forced && !action.automatic && (mode !== "auto" || isMissingPolicy(action))) continue;
+      // The per-tick cap is for idle and budget archives; a missing
+      // folder's archive is not held back by it (#616).
+      const capped = action.verb === "archive" && action.reason !== "folder-missing";
+      if (capped && archives >= MAX_ARCHIVES_PER_TICK) continue;
+      if (!this.stillApplies(action, orphaned)) {
         skipped.push(action);
         continue;
       }
-      if (action.verb === "archive") archives += 1;
+      if (capped) archives += 1;
       executed.push(await this.run(action));
     }
     return this.finish(plan, held ? "battery" : null, executed, skipped);
   }
 
   private async run(action: PlannedAction): Promise<ExecutedAction> {
-    const opts = { reason: TRANSITION_REASON[action.reason] };
+    const note =
+      action.missingMinutes !== null
+        ? `folder missing ${formatMissingFor(action.missingMinutes)}`
+        : undefined;
+    const opts = {
+      reason: TRANSITION_REASON[action.reason],
+      ...(note !== undefined ? { note } : {}),
+    };
     const { lifecycle } = this.deps;
+    const id = action.projectId;
     try {
-      if (action.verb === "wake") await lifecycle.wake(action.projectId, opts);
-      else if (action.verb === "sleep") await lifecycle.sleep(action.projectId, opts);
-      else await lifecycle.archive(action.projectId, opts);
-      this.log(`[loctx lifecycle] ${action.verb} ${action.projectName}: ok`);
+      if (action.verb === "wake") await lifecycle.wake(id, opts);
+      else if (action.verb === "sleep") await lifecycle.sleep(id, opts);
+      else if (action.verb === "restore") await lifecycle.restore(id, opts);
+      else if (action.verb === "purge") await lifecycle.purge(id, opts);
+      else await lifecycle.archive(id, opts);
+      // The success line (name, states, duration, bytes, how long the
+      // folder was missing) is ProjectLifecycle's, one per transition.
       return Object.freeze({ action, ok: true, error: null });
     } catch (err) {
       const error = errorMessage(err);
@@ -321,7 +407,7 @@ export class LifecycleScheduler {
    * action, under the live policy and clock. A budget archive re-checks
    * its tier eligibility (unpinned, data, idle at least a day).
    */
-  private stillApplies(action: PlannedAction): boolean {
+  private stillApplies(action: PlannedAction, orphaned: ReadonlySet<ProjectId>): boolean {
     const { state, reconciler, lifecycle } = this.deps;
     const rec = state.getProjectRecord(action.projectId);
     if (rec === null) return false;
@@ -334,7 +420,7 @@ export class LifecycleScheduler {
     const candidate: PlanCandidate = {
       id: rec.id,
       name: rec.name,
-      optedIn: rec.active,
+      optedIn: rec.active && !orphaned.has(rec.id),
       lifecycle: rec.lifecycle,
       pinned: rec.pinned,
       busy,
@@ -345,12 +431,15 @@ export class LifecycleScheduler {
       indexBytes: 0,
       // The mtime observation stands; a wake re-checks the state it acts on.
       changedOnDisk: action.verb === "wake" && rec.lifecycle === "sleeping",
+      missing: !(this.deps.rootExists ?? isDirectory)(rec.root),
+      missingSince: rec.missingSince,
+      archiveReason: rec.lifecycle === "archived" ? rec.archiveReason : null,
     };
     const now = this.clock();
     const idleMs = idleMsOf(candidate, now);
     const t = thresholdsOf(this.deps.policy());
     if (action.reason === "budget") return budgetTierOf(candidate, t, idleMs) !== null;
-    const rule = ruleFor(candidate, t, idleMs);
+    const rule = ruleFor(candidate, t, idleMs, missingMsOf(candidate, now));
     return rule !== null && rule.verb === action.verb && rule.reason === action.reason;
   }
 

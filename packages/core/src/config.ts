@@ -29,7 +29,12 @@ import {
   type SectionField,
   sectionRecord,
 } from "./config-merge.js";
-import { LIFECYCLE_MODES, type LifecycleMode } from "./lifecycle/plan.js";
+import {
+  LIFECYCLE_MODES,
+  type LifecycleMode,
+  MISSING_FOLDER_POLICIES,
+  type MissingFolderPolicy,
+} from "./lifecycle/plan.js";
 import {
   defaultPaths,
   ensurePaths,
@@ -353,6 +358,17 @@ export interface NetworkConfig {
  *   - `diskBudgetMb`      archive least-recently-used projects until the
  *                         footprint fits (MiB); 0 = no budget.
  *
+ * Projects whose folder is missing (#616), whenever `mode` is not off:
+ *
+ *   - `missingFolder`          archive (default): archive once missing for
+ *                              the grace; purge: delete the index then;
+ *                              suggest: list an archive, act on nothing;
+ *                              ignore: nothing.
+ *   - `missingGraceMinutes`    how long the folder must stay missing first.
+ *   - `missingPurgeAfterDays`  with archive: purge a project still missing
+ *                              this many days after it went missing; 0 =
+ *                              keep the archive forever.
+ *
  * Wake-on-use and user actions work in every mode.
  */
 export interface LifecycleConfig {
@@ -360,6 +376,9 @@ export interface LifecycleConfig {
   readonly sleepAfterDays: number;
   readonly archiveAfterDays: number;
   readonly diskBudgetMb: number;
+  readonly missingFolder: MissingFolderPolicy;
+  readonly missingGraceMinutes: number;
+  readonly missingPurgeAfterDays: number;
 }
 
 /** Background-work policy tied to the machine's resources (#590). */
@@ -438,9 +457,13 @@ export const DEFAULT_LIFECYCLE: LifecycleConfig = Object.freeze({
   sleepAfterDays: 7,
   archiveAfterDays: 30,
   diskBudgetMb: 0,
+  missingFolder: "archive",
+  missingGraceMinutes: 60,
+  missingPurgeAfterDays: 30,
 });
 
 const VALID_LIFECYCLE_MODES: ReadonlySet<LifecycleMode> = new Set(LIFECYCLE_MODES);
+const VALID_MISSING_FOLDER: ReadonlySet<MissingFolderPolicy> = new Set(MISSING_FOLDER_POLICIES);
 
 const DEFAULT_MCP_LOG_MAX_ROWS = 200;
 const DEFAULT_MCP: McpConfig = Object.freeze({
@@ -836,8 +859,32 @@ function mergeLifecycle(
       `lifecycle.mode must be one of ${[...VALID_LIFECYCLE_MODES].join(", ")} (got '${mode}')`,
     );
   }
+  const missingFolder = pick(
+    "lifecycle.missingFolder",
+    "missing_folder",
+    STR,
+    DEFAULT_LIFECYCLE.missingFolder,
+  );
+  if (!VALID_MISSING_FOLDER.has(missingFolder as MissingFolderPolicy)) {
+    throw new ConfigError(
+      `lifecycle.missing_folder must be one of ${[...VALID_MISSING_FOLDER].join(", ")} (got '${missingFolder}')`,
+    );
+  }
   return Object.freeze({
     mode: mode as LifecycleMode,
+    missingFolder: missingFolder as MissingFolderPolicy,
+    missingGraceMinutes: pick(
+      "lifecycle.missingGraceMinutes",
+      "missing_grace_minutes",
+      INT_NON_NEG,
+      DEFAULT_LIFECYCLE.missingGraceMinutes,
+    ),
+    missingPurgeAfterDays: pick(
+      "lifecycle.missingPurgeAfterDays",
+      "missing_purge_after_days",
+      INT_NON_NEG,
+      DEFAULT_LIFECYCLE.missingPurgeAfterDays,
+    ),
     sleepAfterDays: pick(
       "lifecycle.sleepAfterDays",
       "sleep_after_days",

@@ -164,6 +164,7 @@ export function mountProjects(
         markerKind: string | null,
         isOrphaned = false,
         absorbedMarkers: ProjectsRow["absorbedMarkers"] = [],
+        rootMissing = false,
       ): ProjectsRow => {
         const stats = fileStats.get(project.id as ProjectId) ?? {
           files: 0,
@@ -192,6 +193,7 @@ export function mountProjects(
         const lifecycleView = lifecycleOf(project.id);
         const { health, healthHint } = computeHealth({
           isOrphaned,
+          rootMissing,
           lifecycle: lifecycleView,
           watcherState,
           files: filesCount,
@@ -254,9 +256,10 @@ export function mountProjects(
         lifecycle: lifecycleOf(i.project.id),
       }));
       const orphaned: OrphanRow[] = inventory.orphaned.map((o) => ({
-        ...buildRow(o.project, o.lastReconciledAt, null, null, true),
+        ...buildRow(o.project, o.lastReconciledAt, null, null, true, [], !o.rootExists),
         reason: o.reason,
         rootExists: o.rootExists,
+        optedIn: records.get(o.project.id)?.active ?? false,
       }));
 
       const payload: ProjectsPayload = {
@@ -339,6 +342,7 @@ export function mountProjects(
           : null;
       const { health, healthHint } = computeHealth({
         isOrphaned: isOrphan,
+        rootMissing: "rootExists" in found && !found.rootExists,
         lifecycle: detailLifecycle,
         watcherState,
         files: fileStats.files,
@@ -592,6 +596,8 @@ export function mountProjects(
  */
 function computeHealth(input: {
   isOrphaned: boolean;
+  /** #616: an orphan whose recorded root folder is gone. */
+  rootMissing?: boolean;
   /** Lifecycle state and in-flight op (#596); null without a state row. */
   lifecycle?: Pick<ProjectLifecycleView, "state" | "op" | "changedAt" | "archive"> | null;
   watcherState: WatcherState | null;
@@ -603,14 +609,22 @@ function computeHealth(input: {
   /** Daemon is currently reconciling this specific project. */
   reconciling?: { indexed: number | null; total: number | null } | null;
 }): { health: ProjectHealth; healthHint: string } {
+  const lifecycleHealth = lifecycleHealthOf(input.lifecycle ?? null);
   if (input.isOrphaned) {
+    // #616: an orphan's archive or in-flight op is what the user acts on;
+    // sleeping says nothing about a folder that is not there.
+    const lc = input.lifecycle ?? null;
+    if (lifecycleHealth !== null && lc !== null && (lc.op !== null || lc.state === "archived")) {
+      return lifecycleHealth;
+    }
     return {
       health: "orphaned",
       healthHint:
-        "no longer under workspace_roots — purge to remove, or restore the path to make active",
+        input.rootMissing === true
+          ? "folder missing — archive to keep its index in one compact file, or purge to remove it"
+          : "no longer under workspace_roots — purge to remove, or restore the path to make active",
     };
   }
-  const lifecycleHealth = lifecycleHealthOf(input.lifecycle ?? null);
   if (lifecycleHealth !== null) return lifecycleHealth;
   if (input.watcherState === "failed") {
     return {

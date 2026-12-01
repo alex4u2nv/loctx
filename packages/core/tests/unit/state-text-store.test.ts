@@ -450,8 +450,8 @@ describe("schema v14 -> v15 migration (#610)", () => {
 
     const store = new StateStore(dbPath);
     const db = rawOf(store);
-    expect(SCHEMA_VERSION).toBe(15);
-    expect(userVersion(db)).toBe(15);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(15); // v16 (#616) follows
+    expect(userVersion(db)).toBe(SCHEMA_VERSION);
     expect(ftsSql(db)).toMatch(/content\s*=\s*'chunk_text'/);
     expect(ftsSql(db)).toMatch(/content_rowid\s*=\s*'id'/);
     expect(columns(db, "chunk_text")).toEqual(["id", "chunk_id", "document", "symbols"]);
@@ -480,7 +480,7 @@ describe("schema v14 -> v15 migration (#610)", () => {
     raw.close();
     const store = new StateStore(dbPath);
     const db = rawOf(store);
-    expect(userVersion(db)).toBe(15);
+    expect(userVersion(db)).toBe(SCHEMA_VERSION);
     expect(ftsSql(db)).toMatch(/content\s*=\s*'chunk_text'/);
     expect(
       db.prepare("SELECT chunk_id, document, symbols FROM chunk_text ORDER BY chunk_id").all(),
@@ -508,7 +508,7 @@ describe("schema v14 -> v15 migration (#610)", () => {
       raw.close();
       const store = new StateStore(dbPath);
       const db = rawOf(store);
-      expect(userVersion(db)).toBe(15);
+      expect(userVersion(db)).toBe(SCHEMA_VERSION);
       checkFtsIntegrity(db);
       expect(ftsStats(db)).toEqual(stats);
       expect(lexicalRanks(store)).toEqual(ranks);
@@ -531,7 +531,7 @@ describe("schema v14 -> v15 migration (#610)", () => {
     raw.close();
     disk.bavail = null;
     const store = new StateStore(dbPath);
-    expect(userVersion(rawOf(store))).toBe(15);
+    expect(userVersion(rawOf(store))).toBe(SCHEMA_VERSION);
     checkFtsIntegrity(rawOf(store));
     store.close();
   });

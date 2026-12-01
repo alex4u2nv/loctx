@@ -257,11 +257,17 @@ describe("POST /api/reset/project", () => {
           deleted.push(`state:${id}`);
         },
       } as Partial<Runtime["state"]>,
+      // #616: a purge asks for the debounced reclaim pass.
+      reclaim: {
+        request: (reason: string) => {
+          deleted.push(`reclaim:${reason}`);
+        },
+      },
     });
     const { status, body } = await postJson(app, "/api/reset/project", { path: demoRoot });
     expect(status).toBe(200);
     expect((body as { project: { id: string } }).project.id).toBe(demoId);
-    expect(deleted).toEqual([`vectors:${demoId}`, `state:${demoId}`]);
+    expect(deleted).toEqual([`vectors:${demoId}`, `state:${demoId}`, "reclaim:purge"]);
   });
 });
 

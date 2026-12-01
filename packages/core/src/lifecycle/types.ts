@@ -38,7 +38,15 @@ export function isPersistedLifecycleOp(value: unknown): value is PersistedLifecy
 export type LifecycleOp = "waking" | PersistedLifecycleOp;
 
 /** Why a transition ran. */
-export type TransitionReason = "user" | "use" | "schedule" | "budget" | "changed-on-disk";
+export type TransitionReason =
+  | "user"
+  | "use"
+  | "schedule"
+  | "budget"
+  | "changed-on-disk"
+  // #616: the folder went missing (archive, purge) or came back (restore).
+  | "folder-missing"
+  | "folder-returned";
 
 export type LifecycleVerb = "sleep" | "wake" | "archive" | "restore";
 

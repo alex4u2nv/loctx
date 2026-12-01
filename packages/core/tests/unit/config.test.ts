@@ -204,6 +204,9 @@ describe("loadConfig precedence chain", () => {
       sleepAfterDays: 7,
       archiveAfterDays: 30,
       diskBudgetMb: 0,
+      missingFolder: "archive",
+      missingGraceMinutes: 60,
+      missingPurgeAfterDays: 30,
     });
     for (const key of [
       "lifecycle.mode",
@@ -218,7 +221,7 @@ describe("loadConfig precedence chain", () => {
   it("lifecycle loads YAML values and stamps their source (#595)", () => {
     writeFileSync(
       configPath,
-      "lifecycle:\n  mode: auto\n  sleep_after_days: 0\n  archive_after_days: 3\n  disk_budget_mb: 2048\n",
+      "lifecycle:\n  mode: auto\n  sleep_after_days: 0\n  archive_after_days: 3\n  disk_budget_mb: 2048\n  missing_folder: purge\n  missing_grace_minutes: 0\n",
       "utf-8",
     );
     const config = loadConfig({ configPath });
@@ -227,6 +230,9 @@ describe("loadConfig precedence chain", () => {
       sleepAfterDays: 0,
       archiveAfterDays: 3,
       diskBudgetMb: 2048,
+      missingFolder: "purge",
+      missingGraceMinutes: 0,
+      missingPurgeAfterDays: 30,
     });
     expect(config.sources["lifecycle.mode"]).toBe("global");
     expect(config.sources["lifecycle.diskBudgetMb"]).toBe("global");
@@ -238,7 +244,17 @@ describe("loadConfig precedence chain", () => {
     expect(() => loadConfig({ configPath })).toThrow(
       /lifecycle\.mode must be one of off, suggest, auto/,
     );
-    for (const key of ["sleep_after_days", "archive_after_days", "disk_budget_mb"]) {
+    writeFileSync(configPath, "lifecycle:\n  missing_folder: shred\n", "utf-8");
+    expect(() => loadConfig({ configPath })).toThrow(
+      /lifecycle\.missing_folder must be one of archive, purge, suggest, ignore/,
+    );
+    for (const key of [
+      "sleep_after_days",
+      "archive_after_days",
+      "disk_budget_mb",
+      "missing_grace_minutes",
+      "missing_purge_after_days",
+    ]) {
       writeFileSync(configPath, `lifecycle:\n  ${key}: -1\n`, "utf-8");
       expect(() => loadConfig({ configPath }), key).toThrow(ConfigError);
     }

@@ -259,6 +259,69 @@
   change: `quality/long-params` now uses lizard's parameter counts and
   `quality/deep-nesting` can escalate to a warning on high cyclomatic
   complexity.
+- Projects whose folder was deleted, moved or sits on an unmounted
+  volume are handled by the lifecycle and the analyzers (#616). The
+  analyzer and code-health backfills skip them, so a boot no longer
+  enqueues tasks that fail with `ENOENT`, and logs one line with the
+  number of projects skipped. The same pass deletes the `failed`
+  enrichment rows such projects already hold, so existing installs
+  recover at the next start without a rebuild; the files are analyzed
+  again once the folder is back. A deleted folder now cleans up its
+  index on its own. New `lifecycle` settings: `missing_folder`
+  (`archive`, the default; `purge`; `suggest`; `ignore`),
+  `missing_grace_minutes` (60) and `missing_purge_after_days` (30, 0 =
+  keep). With `archive`, a project whose folder has been missing for
+  the grace is archived (reason `folder-missing`), restored when the
+  folder comes back, and purged (archive file and record) once it has
+  been missing for `missing_purge_after_days`; `purge` deletes the
+  index at the grace instead; `suggest` lists an archive at once and
+  acts on nothing; `ignore` does nothing. These actions run in
+  `suggest` and `auto` mode alike, are not limited by the two archives
+  per tick, keep the battery gating, and skip pinned projects; `mode:
+  off` turns them off. A missing project is never slept or woken. The
+  state DB moves to schema 16, which adds `projects.missing_since` (the
+  first tick that saw the folder missing, so the grace survives daemon
+  restarts) and `projects.archive_reason` (only a project archived
+  while its folder was missing is restored when the folder comes back,
+  not one archived for being idle). Every orphan plans as not opted
+  in, so one whose folder still exists outside `workspace_roots` is
+  never slept or woken, only archived by the idle rule for deactivated
+  projects; its wake or restore in the daemon skips the watcher,
+  reconcile and backfill. `loctx lifecycle` (table and `--json`, which
+  gains `missing` and `outlook`) says what will happen and when
+  (`archive in 43 min (folder-missing)`, `purge on 2026-12-31`),
+  `/api/projects` orphan rows gain `optedIn`, and the Orphaned section
+  of /projects marks these projects "folder missing" and offers archive
+  and restore next to purge. The CLI lifecycle verbs accept the old
+  path of a project whose folder is gone. Archive reads only the index; restore and wake of such a
+  project bring the index back without a reconcile, watcher or analyzer
+  backfill, and say so in a warning. Before this, restore ran a
+  reconcile that removed every restored file because none existed on
+  disk. An archive that cannot be used (another embedding model, a
+  newer schema, a bad hash) is kept and the restore refused, since
+  there is nothing to re-index from. When the archive file is gone as
+  well, restore leaves the project awake and empty, without a pending
+  rebuild, and says nothing was recoverable. The daemon logs one line per
+  lifecycle transition with the project, states, archive size,
+  duration, reason and, for a missing folder, how long it has been
+  missing; the scheduler's own `: ok` line is gone.
+- Index cleanup controls (#616). The dashboard gains an Index cleanup
+  card and /projects the same panel: the projects whose folder is
+  missing on one line with their index size and what the policy will
+  do ("archives automatically in 43 min", "2 archived, deleted on …"),
+  one "Archive all" and one "Delete all" button behind a single confirm
+  each, apply buttons for the other pending suggestions, the archive
+  total, the reclaimable size and the last reclaim. `POST
+  /api/projects/bulk` (`{ verb: "archive" | "purge", paths }` or
+  `{ verb, missing: true }`) queues several projects in one request and
+  answers per project (accepted, or pinned, busy, not found); `GET
+  /api/lifecycle/cleanup` feeds the panel. CLI: `loctx archive
+  --missing` and `loctx purge --missing --force` with a summary line.
+  After an archive or a purge, from a user, the scheduler or a bulk
+  request, the daemon runs one maintenance pass (vector compaction and
+  SQLite maintenance) about a minute after the last one, never during
+  a reconcile or another pass, instead of waiting for the daily one;
+  `/api/status` `maintenance.reclaimDueAt` says when.
 
 ## [0.7.0] - 2026-09-30
 
