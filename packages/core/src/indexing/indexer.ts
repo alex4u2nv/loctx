@@ -414,7 +414,6 @@ export class ProjectIndexer {
         projectId: project.id,
         relPath,
         embedding,
-        document: c.content,
         metadata: {
           language,
           kind: c.kind,

@@ -44,6 +44,13 @@ function fileState(p: Project, sha = "deadbeef"): FileState {
   };
 }
 
+type CountDb = { prepare(sql: string): { get(): { n: number } } };
+const countOf = (store: StateStore, table: string): number =>
+  (store as unknown as { db: CountDb })["db"].prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
+/** Rows in the contentless chunks_fts (#587); count(*) works without content. */
+const ftsCount = (store: StateStore): number => countOf(store, "chunks_fts");
+const textCount = (store: StateStore): number => countOf(store, "chunk_text");
+
 describe("StateStore", () => {
   it("round-trips a project + file across reopens", () => {
     const dbPath = join(tmp, "state.db");
@@ -475,7 +482,7 @@ describe("StateStore", () => {
     store.close();
   });
 
-  it("replaceChunks writes both chunks and chunks_fts in one transaction", () => {
+  it("replaceChunks writes chunks, chunk_text and chunks_fts in one transaction", () => {
     const project = makeProject();
     const store = new StateStore(join(tmp, "state.db"));
     store.upsertProject(project);
@@ -510,16 +517,27 @@ describe("StateStore", () => {
 
     expect(store.listChunks(fs.fileId)).toHaveLength(2);
 
-    // Reach into the same DB to confirm chunks_fts populated.
-    type Row = { chunk_id: string; document: string; symbols: string };
-    const db = (store as unknown as { db: { prepare(sql: string): { all(): Row[] } } })["db"];
-    const ftsRows = db
-      .prepare("SELECT chunk_id, document, symbols FROM chunks_fts ORDER BY chunk_id")
+    // Reach into the same DB to confirm chunk_text and chunks_fts populated.
+    // chunks_fts is contentless (#587): it answers MATCH by rowid only.
+    type Row = { chunk_id: string; document: string };
+    const db = (
+      store as unknown as { db: { prepare(sql: string): { all(...args: unknown[]): Row[] } } }
+    )["db"];
+    const textRows = db
+      .prepare("SELECT chunk_id, document FROM chunk_text ORDER BY chunk_id")
       .all();
-    expect(ftsRows.map((r) => r.chunk_id)).toEqual(["c1", "c2"]);
-    expect(ftsRows[0]?.document).toContain("hello");
-    expect(ftsRows[0]?.symbols).toBe("hello");
-    expect(ftsRows[1]?.symbols).toBe("Greeter");
+    expect(textRows.map((r) => r.chunk_id)).toEqual(["c1", "c2"]);
+    expect(textRows[0]?.document).toContain("hello");
+    const match = (q: string): string[] =>
+      db
+        .prepare(
+          "SELECT t.chunk_id FROM chunks_fts JOIN chunk_text t ON t.id = chunks_fts.rowid WHERE chunks_fts MATCH ?",
+        )
+        .all(q)
+        .map((r) => r.chunk_id);
+    expect(match("symbols:hello")).toEqual(["c1"]);
+    expect(match("symbols:Greeter")).toEqual(["c2"]);
+    expect(match("world")).toEqual(["c1"]);
 
     store.close();
   });
@@ -549,15 +567,15 @@ describe("StateStore", () => {
 
     type Row = { chunk_id: string };
     const db = (store as unknown as { db: { prepare(sql: string): { all(): Row[] } } })["db"];
-    const ftsRows = db
-      .prepare(`SELECT chunk_id FROM chunks_fts WHERE file_id = '${fs.fileId}'`)
-      .all();
-    expect(ftsRows.map((r) => r.chunk_id)).toEqual(["c2"]);
+    const textRows = db.prepare("SELECT chunk_id FROM chunk_text").all();
+    expect(textRows.map((r) => r.chunk_id)).toEqual(["c2"]);
+    expect(ftsCount(store)).toBe(1);
+    expect(store.searchLexical({ query: "old" })).toEqual([]);
 
     store.close();
   });
 
-  it("deleteFile cascades to chunks and chunks_fts", () => {
+  it("deleteFile cascades to chunks, chunk_text and chunks_fts", () => {
     const project = makeProject();
     const store = new StateStore(join(tmp, "state.db"));
     store.upsertProject(project);
@@ -581,17 +599,13 @@ describe("StateStore", () => {
     store.deleteFile(project.id, "src/a.py");
 
     expect(store.listChunks(fs.fileId)).toEqual([]);
-    type Row = { count: number };
-    const db = (store as unknown as { db: { prepare(sql: string): { get(): Row } } })["db"];
-    const row = db
-      .prepare(`SELECT COUNT(*) AS count FROM chunks_fts WHERE file_id = '${fs.fileId}'`)
-      .get();
-    expect(row.count).toBe(0);
+    expect(textCount(store)).toBe(0);
+    expect(ftsCount(store)).toBe(0);
 
     store.close();
   });
 
-  it("deleteProject cascades to chunks_fts, chunks, files, projects", () => {
+  it("deleteProject cascades to chunks_fts, chunk_text, chunks, files, projects", () => {
     const project = makeProject();
     const store = new StateStore(join(tmp, "state.db"));
     store.upsertProject(project);
@@ -612,33 +626,18 @@ describe("StateStore", () => {
       },
     ]);
 
-    type CountRow = { count: number };
-    const db = (
-      store as unknown as { db: { prepare(sql: string): { get(...args: unknown[]): CountRow } } }
-    )["db"];
-    const count = (table: string): number =>
-      db
-        .prepare(
-          `SELECT COUNT(*) AS count FROM ${table} WHERE project_id = ? OR file_id IN (SELECT file_id FROM files WHERE project_id = ?)`,
-        )
-        .get(project.id, project.id).count;
-
     // Sanity: chunks present.
     expect(store.listChunks(fs.fileId)).toHaveLength(1);
+    expect(textCount(store)).toBe(1);
+    expect(ftsCount(store)).toBe(1);
 
     store.deleteProject(project.id);
 
     expect(store.getProject(project.id)).toBeNull();
     expect(store.listFiles(project.id)).toEqual([]);
     expect(store.listChunks(fs.fileId)).toEqual([]);
-    // chunks_fts: filter by project_id directly since file row is gone.
-    const ftsCount = db
-      .prepare("SELECT COUNT(*) AS count FROM chunks_fts WHERE project_id = ?")
-      .get(project.id);
-    expect(ftsCount.count).toBe(0);
-    // Suppress the unused-helper warning when COUNT runs above doesn't trip
-    // — the JOIN-style helper above is a sanity convenience for diagnostics.
-    void count;
+    expect(textCount(store)).toBe(0);
+    expect(ftsCount(store)).toBe(0);
 
     store.close();
   });
@@ -681,7 +680,7 @@ describe("StateStore", () => {
     )["db"];
     const hits = db
       .prepare(
-        "SELECT chunk_id, bm25(chunks_fts) AS rank FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY bm25(chunks_fts) LIMIT 5",
+        "SELECT t.chunk_id, bm25(chunks_fts) AS rank FROM chunks_fts JOIN chunk_text t ON t.id = chunks_fts.rowid WHERE chunks_fts MATCH ? ORDER BY bm25(chunks_fts) LIMIT 5",
       )
       .all("authentication");
     expect(hits[0]?.chunk_id).toBe("auth");
@@ -1570,7 +1569,7 @@ describe("StateStore duplicate_windows (#586)", () => {
     const store = new StateStore(dbPath);
     const db = rawDb(store);
     expect(db.prepare("PRAGMA user_version").get()?.["user_version"]).toBe(SCHEMA_VERSION);
-    expect(SCHEMA_VERSION).toBe(12);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(12);
     expect(store.getFileEnrichment(toFileId("f-a"), "duplicates")).toBeNull();
     expect(store.getFileEnrichment(toFileId("f-a"), "lizard")?.payloadJson).toBe(
       '{"functions":[]}',

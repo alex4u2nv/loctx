@@ -194,9 +194,14 @@ export function uniqueIds(
 
 /**
  * Build a SearchResult from whichever branch(es) returned this chunk.
- * Vector matches carry richer metadata (language is stored, snippet is
- * the embedded document); lexical matches carry start/end_line + kind
- * via the JOIN to chunks. Either is enough on its own.
+ * Vector matches carry richer metadata (language is stored); lexical
+ * matches carry start/end_line + kind via the JOIN to chunks and the
+ * chunk text. Either is enough on its own.
+ *
+ * `document` is the chunk text looked up from chunk_text for hits the
+ * lexical branch didn't return (#587: Lance no longer stores text). Both
+ * sources hold the same body, so preferring the lexical copy changes
+ * nothing about the snippet.
  */
 export function assembleResult(
   fused: FusedEntry,
@@ -204,6 +209,7 @@ export function assembleResult(
   lexical: LexicalMatch | undefined,
   projectsById: ReadonlyMap<string, Project>,
   analyzer: AnalyzerMetadata | null,
+  document: string,
 ): SearchResult {
   const { projectId, relPath, kind, symbols } = mergeBranchFields(vector, lexical);
   const project = projectsById.get(projectId) ?? null;
@@ -216,7 +222,7 @@ export function assembleResult(
 
   const startLine = lexical?.startLine ?? Number(vector?.metadata["start_line"] ?? 0);
   const endLine = lexical?.endLine ?? Number(vector?.metadata["end_line"] ?? 0);
-  const snippet = vector?.document ?? lexical?.document ?? "";
+  const snippet = lexical?.document ?? document;
 
   return Object.freeze({
     projectId,

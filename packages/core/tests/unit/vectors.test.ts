@@ -1,4 +1,6 @@
+import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { Field, FixedSizeList, Float32, Int32, Schema, Utf8 } from "apache-arrow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   type ChunkId,
@@ -11,6 +13,7 @@ import {
 } from "../../src/models.js";
 import { StateStore } from "../../src/storage/state.js";
 import {
+  collectionNameFor,
   createVectorStore,
   type EmbeddedChunk,
   purgeProjectVectors,
@@ -57,7 +60,6 @@ function chunk(
     projectId: pid,
     relPath: "src/a.ts",
     embedding: vec,
-    document: `doc-${id}`,
     metadata: { language: "ts", kind: "function", start_line: 1, end_line: 10, symbols: "foo" },
     ...overrides,
   };
@@ -78,7 +80,12 @@ describe("VectorStore (LanceDB)", () => {
     expect(results).toHaveLength(2);
     expect(results[0]?.chunkId).toBe("c1");
     expect(results[0]?.score).toBeGreaterThan(results[1]?.score ?? Number.NEGATIVE_INFINITY);
-    expect(results[0]?.document).toBe("doc-c1");
+    // #587: chunk text lives in SQLite; no match carries it, at the top
+    // level or in metadata.
+    for (const r of results) {
+      expect(r).not.toHaveProperty("document");
+      expect(r.metadata).not.toHaveProperty("document");
+    }
     expect(results[0]?.metadata).toMatchObject({
       project_id: "p1",
       rel_path: "src/a.ts",
@@ -89,13 +96,11 @@ describe("VectorStore (LanceDB)", () => {
   it("merge-inserts replace existing rows on the same chunk_id", async () => {
     const store = createVectorStore(join(tmp, "vectors"), identity, state);
     await store.upsertChunks([chunk("c1", unitVector(1, 0, 0, 0))]);
-    await store.upsertChunks([
-      chunk("c1", unitVector(0, 1, 0, 0), { document: "updated", relPath: "src/b.ts" }),
-    ]);
+    await store.upsertChunks([chunk("c1", unitVector(0, 1, 0, 0), { relPath: "src/b.ts" })]);
 
     expect(await store.count()).toBe(1);
     const [hit] = await store.query({ embedding: unitVector(0, 1, 0, 0), k: 1 });
-    expect(hit?.document).toBe("updated");
+    expect(hit?.chunkId).toBe("c1");
     expect(hit?.metadata).toMatchObject({ rel_path: "src/b.ts" });
   });
 
@@ -219,5 +224,112 @@ describe("VectorStore.scanChunks (#523)", () => {
 
     const capped = await store.scanChunks({ limit: 2 });
     expect(capped).toHaveLength(2);
+  });
+});
+
+// ---- legacy `document` column (#587) ------------------------------------
+
+/** The pre-#587 Lance schema, with the chunk text column. */
+function legacySchema(): Schema {
+  return new Schema([
+    new Field("chunk_id", new Utf8(), false),
+    new Field("project_id", new Utf8(), false),
+    new Field("file_id", new Utf8(), false),
+    new Field("rel_path", new Utf8(), false),
+    new Field("language", new Utf8(), true),
+    new Field("kind", new Utf8(), true),
+    new Field("symbols", new Utf8(), true),
+    new Field("start_line", new Int32(), true),
+    new Field("end_line", new Int32(), true),
+    new Field("document", new Utf8(), false),
+    new Field("vector", new FixedSizeList(DIM, new Field("item", new Float32(), true)), false),
+  ]);
+}
+
+function dirBytes(dir: string): number {
+  return readdirSync(dir, { withFileTypes: true }).reduce((total, entry) => {
+    const path = join(dir, entry.name);
+    return total + (entry.isDirectory() ? dirBytes(path) : statSync(path).size);
+  }, 0);
+}
+
+type RawTable = {
+  schema(): Promise<{ fields: Array<{ name: string }> }>;
+  version(): Promise<number>;
+  countRows(): Promise<number>;
+};
+async function openRaw(dir: string): Promise<RawTable> {
+  const lancedb = await import("@lancedb/lancedb");
+  const db = await lancedb.connect(dir);
+  return (await db.openTable(collectionNameFor(identity))) as unknown as RawTable;
+}
+const fieldNames = async (t: RawTable): Promise<string[]> =>
+  (await t.schema()).fields.map((f) => f.name);
+
+describe("VectorStore legacy document column (#587)", () => {
+  const ROWS = 200;
+
+  async function seedLegacyTable(dir: string): Promise<void> {
+    const lancedb = await import("@lancedb/lancedb");
+    const db = await lancedb.connect(dir);
+    const rows = Array.from({ length: ROWS }, (_, i) => ({
+      chunk_id: `c${i}`,
+      project_id: "p1",
+      file_id: "f1",
+      rel_path: "src/a.ts",
+      language: "ts",
+      kind: "function",
+      symbols: "",
+      start_line: i,
+      end_line: i + 1,
+      document: `${"x".repeat(6000)}${i}`,
+      vector: [...unitVector(1, i + 1, 0, 0)],
+    }));
+    const table = await db.createEmptyTable(collectionNameFor(identity), legacySchema());
+    await table.add(rows);
+    // One compacted fragment, as a long-running daemon leaves it.
+    await table.optimize({ cleanupOlderThan: new Date(), deleteUnverified: true });
+  }
+
+  it("drops the column in place on open, keeps every row, and reclaims space at compact()", async () => {
+    const dir = join(tmp, "vectors");
+    await seedLegacyTable(dir);
+    const before = dirBytes(dir);
+
+    const store = createVectorStore(dir, identity, state);
+    const [hit] = await store.query({ embedding: unitVector(1, 1, 0, 0), k: 1 });
+    expect(hit?.chunkId).toBe("c0");
+    expect(hit?.metadata).not.toHaveProperty("document");
+
+    const raw = await openRaw(dir);
+    expect(await fieldNames(raw)).not.toContain("document");
+    expect(await raw.countRows()).toBe(ROWS);
+
+    await store.upsertChunks([chunk("new", unitVector(0, 0, 0, 1))]);
+    expect(await store.count()).toBe(ROWS + 1);
+
+    await store.compact();
+    // 200 rows x 6 KB of text was ~1.2 MB; what is left is ids + vectors.
+    expect(dirBytes(dir)).toBeLessThan(before / 4);
+    expect(await store.count()).toBe(ROWS + 1);
+  });
+
+  it("reopening an already-migrated table writes no new Lance version", async () => {
+    const dir = join(tmp, "vectors");
+    await seedLegacyTable(dir);
+    await createVectorStore(dir, identity, state).count();
+    const version = await (await openRaw(dir)).version();
+
+    await createVectorStore(dir, identity, state).count();
+    expect(await (await openRaw(dir)).version()).toBe(version);
+  });
+
+  it("two stores opening one legacy table concurrently both succeed", async () => {
+    const dir = join(tmp, "vectors");
+    await seedLegacyTable(dir);
+    const a = createVectorStore(dir, identity, state);
+    const b = createVectorStore(dir, identity, state);
+    expect(await Promise.all([a.count(), b.count()])).toEqual([ROWS, ROWS]);
+    expect(await fieldNames(await openRaw(dir))).not.toContain("document");
   });
 });

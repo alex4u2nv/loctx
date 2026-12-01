@@ -6,6 +6,17 @@
 
 ### Changed
 
+- Chunk text is stored once (#587), in a new SQLite `chunk_text` table.
+  The Lance vector table drops its `document` column in place on first
+  open (no re-embedding, no table copy), and `chunks_fts` becomes a
+  contentless-delete FTS5 index keyed by `chunk_text.id`. Re-indexing a
+  file and `find_usages` no longer scan the FTS table, and duplicate FTS
+  rows that could return one chunk twice are gone. Upgrading (schema
+  v13) rewrites the text and FTS index in one transaction and refuses
+  to start, changing nothing, when the data dir's disk lacks headroom
+  (about 1.7 times the live database). The first maintenance pass
+  reclaims the space, most of it from the Lance table, which kept a
+  second copy of every chunk's text.
 - Duplicate detection stores winnowed windows in a dedicated
   `duplicate_windows` table instead of every stride-1 window inside
   `file_enrichments.payload_json` (#586). New key

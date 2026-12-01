@@ -32,7 +32,6 @@ export interface EmbeddedChunk {
   readonly projectId: ProjectId;
   readonly relPath: string;
   readonly embedding: ReadonlyArray<number>;
-  readonly document: string;
   readonly metadata: Readonly<Record<string, string | number | boolean>>;
 }
 
@@ -51,7 +50,6 @@ export interface VectorMatch {
   readonly chunkId: string;
   readonly score: number;
   readonly metadata: Readonly<Record<string, unknown>>;
-  readonly document: string;
 }
 
 /** One row of {@link VectorStore.scanChunks}: chunk identity + its vector. */
@@ -74,6 +72,8 @@ export function collectionNameFor(identity: EmbeddingIdentity): string {
 // @loctx/core to resolve the native bindings; the dynamic-import guard
 // is the whole point.
 interface LanceTable {
+  schema(): Promise<{ readonly fields: ReadonlyArray<{ readonly name: string }> }>;
+  dropColumns(columns: string[]): Promise<unknown>;
   add(records: ReadonlyArray<Record<string, unknown>>): Promise<unknown>;
   delete(predicate: string): Promise<unknown>;
   countRows(filter?: string): Promise<number>;
@@ -175,6 +175,16 @@ export function createVectorStore(
   let table: LanceTable | null = null;
   let openPromise: Promise<LanceTable> | null = null;
 
+  // LanceDB's merge-insert / delete paths grab a writer lock per call and
+  // give up with "Too many concurrent writers" after a short retry budget
+  // (#142). The integrated daemon issues writes from two streams — the
+  // watcher (debounced indexFile) and the reconciler (periodic indexProject)
+  // — and on a workspace with N projects those streams race. Serialising
+  // every write through this mutex turns the race into a clean queue;
+  // reads stay parallel because they don't take a writer. Declared before
+  // ready() because the legacy column drop on open is a write too (#587).
+  const writeMutex = new AsyncMutex();
+
   /**
    * Lazy: opens (or creates) the Lance table on first use. Concurrent
    * first-callers share the same Promise — otherwise two of them race
@@ -187,22 +197,16 @@ export function createVectorStore(
       const lancedb = (await import("@lancedb/lancedb")) as unknown as LanceModule;
       const db = await lancedb.connect(vectorDir);
       const names = await db.tableNames();
-      table = names.includes(collectionName)
-        ? await db.openTable(collectionName)
+      const opened = names.includes(collectionName)
+        ? await writeMutex.runExclusive(async () =>
+            openWithoutLegacyDocument(db, collectionName, await db.openTable(collectionName)),
+          )
         : await db.createEmptyTable(collectionName, buildSchema(identity.dimension));
-      return table;
+      table = opened;
+      return opened;
     })();
     return openPromise;
   };
-
-  // LanceDB's merge-insert / delete paths grab a writer lock per call and
-  // give up with "Too many concurrent writers" after a short retry budget
-  // (#142). The integrated daemon issues writes from two streams — the
-  // watcher (debounced indexFile) and the reconciler (periodic indexProject)
-  // — and on a workspace with N projects those streams race. Serialising
-  // every write through this mutex turns the race into a clean queue;
-  // reads stay parallel because they don't take a writer.
-  const writeMutex = new AsyncMutex();
 
   const api: VectorStore = {
     count: async () => (await ready()).countRows(),
@@ -335,6 +339,50 @@ export async function purgeProjectVectors(
 
 // ---- helpers -----------------------------------------------------------
 
+const hasDocumentColumn = async (t: LanceTable): Promise<boolean> =>
+  (await t.schema()).fields.some((f) => f.name === "document");
+
+/**
+ * #587: chunk text moved to SQLite (chunk_text). dropColumns is
+ * metadata-only and Lance's compaction skips a table that is one
+ * compacted fragment, so rewrite one row to give the next compact()
+ * fragments to merge; that compaction is what frees the text's bytes.
+ * No re-embedding, no table copy. Returns early once the column is gone,
+ * so an already-migrated table gets one schema read and no new version.
+ */
+async function dropLegacyDocumentColumn(t: LanceTable): Promise<void> {
+  if (!(await hasDocumentColumn(t))) return;
+  await t.dropColumns(["document"]);
+  const [row] = await t.query().limit(1).toArray();
+  if (row === undefined) return;
+  await t
+    .mergeInsert("chunk_id")
+    .whenMatchedUpdateAll()
+    .whenNotMatchedInsertAll()
+    .execute([{ ...row, vector: Array.from(row["vector"] as Iterable<number>, Number) }]);
+}
+
+/**
+ * Run {@link dropLegacyDocumentColumn}, tolerating a second process that
+ * opened the same vector dir and dropped the column first: its drop makes
+ * ours throw, so reopen, re-check the schema, and carry on when the
+ * column is gone. Any other failure propagates.
+ */
+async function openWithoutLegacyDocument(
+  db: LanceConnection,
+  name: string,
+  t: LanceTable,
+): Promise<LanceTable> {
+  try {
+    await dropLegacyDocumentColumn(t);
+    return t;
+  } catch (err) {
+    const reopened = await db.openTable(name);
+    if (await hasDocumentColumn(reopened)) throw err;
+    return reopened;
+  }
+}
+
 function buildSchema(dimension: number): Schema {
   // FixedSizeList<Float32>[dim] is the canonical Lance vector layout. The
   // remaining columns are flat, not nested, so SQL `where` predicates work
@@ -349,7 +397,6 @@ function buildSchema(dimension: number): Schema {
     new Field("symbols", new Utf8(), true),
     new Field("start_line", new Int32(), true),
     new Field("end_line", new Int32(), true),
-    new Field("document", new Utf8(), false),
     new Field(
       "vector",
       new FixedSizeList(dimension, new Field("item", new Float32(), true)),
@@ -370,7 +417,6 @@ function toRecord(c: EmbeddedChunk): Record<string, unknown> {
     symbols: stringOrNull(meta["symbols"]),
     start_line: numberOrNull(meta["start_line"]),
     end_line: numberOrNull(meta["end_line"]),
-    document: c.document,
     vector: Array.from(c.embedding, Number),
   };
 }
@@ -380,17 +426,19 @@ function toMatch(row: Record<string, unknown>): VectorMatch {
   // With distanceType=cosine the value is in [0, 2]; map to [-1, 1] in the
   // same direction as the original implementation (`1 - distance`).
   const distance = typeof row["_distance"] === "number" ? (row["_distance"] as number) : 0;
+  // Defensive: should a `document` column ever be present (a table from a
+  // pre-#587 build), chunk text must not leak into metadata.
   const { chunk_id, document, vector, _distance, ...rest } = row as Record<string, unknown> & {
     chunk_id?: unknown;
     document?: unknown;
   };
+  void document;
   void vector;
   void _distance;
   return {
     chunkId: String(chunk_id ?? ""),
     score: 1 - distance,
     metadata: Object.freeze(rest),
-    document: typeof document === "string" ? document : "",
   };
 }
 

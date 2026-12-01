@@ -78,6 +78,8 @@ function fakeState(
     // these unit fixtures, so every file has 0 inbound references. The
     // searcher batches these via inboundCounts (#446).
     inboundCount: () => 0,
+    // Vector-only hits take their snippet from chunk_text (#587).
+    getChunkDocuments: () => new Map<string, string>(),
     inboundCounts: () => new Map<string, number>(),
     // Enrichment surfacing (lizard, etc.) reads file_enrichments via
     // getFile + getFileEnrichment. Stub them to nothing so the suite
@@ -115,7 +117,6 @@ describe("WorkspaceSearcher result enrichment", () => {
         {
           chunkId: "c1",
           score: 0.9,
-          document: "function foo() {}",
           metadata: { ...baseMeta, project_id: "p1" },
         },
       ]),
@@ -141,7 +142,6 @@ describe("WorkspaceSearcher result enrichment", () => {
         {
           chunkId: "c2",
           score: 0.5,
-          document: "stale",
           metadata: { ...baseMeta, project_id: "ghost" },
         },
       ]),
@@ -197,7 +197,6 @@ describe("WorkspaceSearcher result enrichment", () => {
         {
           chunkId: "c1",
           score: 0.9,
-          document: "function foo() {}",
           metadata: { ...baseMeta, project_id: "p1" },
         },
       ]),
@@ -218,11 +217,10 @@ describe("WorkspaceSearcher result enrichment", () => {
     const b = fakeProject("p2", "beta", "/tmp/beta");
     const searcher = new WorkspaceSearcher(
       fakeVectors([
-        { chunkId: "c1", score: 0.9, document: "a", metadata: { ...baseMeta, project_id: "p1" } },
+        { chunkId: "c1", score: 0.9, metadata: { ...baseMeta, project_id: "p1" } },
         {
           chunkId: "c2",
           score: 0.8,
-          document: "b",
           metadata: { ...baseMeta, project_id: "p2", rel_path: "lib/b.ts" },
         },
       ]),
@@ -247,6 +245,7 @@ describe("authority ranking (#427)", () => {
       getAnalyzersByChunkIds: () => new Map(),
       // governance.md is linked by 10 other docs; the slide deck by none.
       // The searcher batches these via inboundCounts (#446).
+      getChunkDocuments: () => new Map<string, string>(),
       inboundCounts: (paths: ReadonlyArray<string>) =>
         new Map(paths.map((p) => [p, p.endsWith("governance.md") ? 10 : 0])),
       getFile: () => null,
@@ -268,14 +267,12 @@ describe("authority ranking (#427)", () => {
         {
           chunkId: "deck",
           score: 0.9,
-          document: "approval gate slide",
           metadata: { ...baseMeta, project_id: "p1", rel_path: "presentations/deck.md" },
         },
         // …the canonical process doc lower.
         {
           chunkId: "gov",
           score: 0.5,
-          document: "approval gate process",
           metadata: { ...baseMeta, project_id: "p1", rel_path: "governance.md" },
         },
       ]),
@@ -445,13 +442,11 @@ describe("WorkspaceSearcher hybrid retrieval (RRF)", () => {
       {
         chunkId: "c1",
         score: 0.95,
-        document: "vector hit",
         metadata: { ...baseMeta, project_id: "p1", rel_path: "a.ts" },
       },
       {
         chunkId: "c2",
         score: 0.5,
-        document: "vector only",
         metadata: { ...baseMeta, project_id: "p1", rel_path: "b.ts" },
       },
     ];
@@ -497,7 +492,6 @@ describe("WorkspaceSearcher hybrid retrieval (RRF)", () => {
         {
           chunkId: "c1",
           score: 0.9,
-          document: "x",
           metadata: { ...baseMeta, project_id: "p1" },
         },
       ]),
@@ -532,6 +526,7 @@ describe("WorkspaceSearcher hybrid retrieval (RRF)", () => {
       }),
       getAnalyzersByChunkIds: () => new Map(),
       inboundCount: () => 0,
+      getChunkDocuments: () => new Map<string, string>(),
       inboundCounts: () => new Map<string, number>(),
       getFile: () => null,
       getFileEnrichment: () => null,
@@ -541,7 +536,6 @@ describe("WorkspaceSearcher hybrid retrieval (RRF)", () => {
         {
           chunkId: "c1",
           score: 0.9,
-          document: "x",
           metadata: { ...baseMeta, project_id: "p1" },
         },
       ]),
@@ -581,6 +575,7 @@ describe("WorkspaceSearcher analyzer-driven match reasons (#60)", () => {
   ): StateStore {
     return {
       searchLexical: () => [...matches],
+      getChunkDocuments: () => new Map<string, string>(),
       inboundCounts: () => new Map<string, number>(),
       getAnalyzersByChunkIds: (ids: ReadonlyArray<string>) => {
         const m = new Map<string, AnalyzerMetadata | null>();
@@ -599,7 +594,6 @@ describe("WorkspaceSearcher analyzer-driven match reasons (#60)", () => {
         {
           chunkId: "c1",
           score: 0.8,
-          document: "export function authenticateUser() {}",
           metadata: { ...baseMeta, project_id: "p1", rel_path: "auth.ts" },
         },
       ]),
@@ -619,7 +613,6 @@ describe("WorkspaceSearcher analyzer-driven match reasons (#60)", () => {
         {
           chunkId: "r1",
           score: 0.5,
-          document: "exec(cmd)",
           metadata: { ...baseMeta, project_id: "p1", rel_path: "shell.ts" },
         },
       ]),
@@ -639,7 +632,6 @@ describe("WorkspaceSearcher analyzer-driven match reasons (#60)", () => {
         {
           chunkId: "x1",
           score: 0.5,
-          document: "deeply nested",
           metadata: { ...baseMeta, project_id: "p1", rel_path: "nested.ts" },
         },
       ]),
@@ -659,13 +651,11 @@ describe("WorkspaceSearcher analyzer-driven match reasons (#60)", () => {
         {
           chunkId: "c1",
           score: 0.5,
-          document: "x",
           metadata: { ...baseMeta, project_id: "p1", rel_path: "a.ts" },
         },
         {
           chunkId: "c2",
           score: 0.4,
-          document: "y",
           metadata: { ...baseMeta, project_id: "p1", rel_path: "b.ts" },
         },
       ]),
@@ -727,6 +717,7 @@ describe("WorkspaceSearcher coverage expansion (#72)", () => {
   }): StateStore {
     return {
       searchLexical: () => [],
+      getChunkDocuments: () => new Map<string, string>(),
       inboundCounts: () => new Map<string, number>(),
       getAnalyzersByChunkIds: (ids: ReadonlyArray<string>) => {
         const m = new Map<string, AnalyzerMetadata | null>();
@@ -748,7 +739,6 @@ describe("WorkspaceSearcher coverage expansion (#72)", () => {
         {
           chunkId: "auth",
           score: 0.9,
-          document: "export function authenticate() {}",
           metadata: { ...baseMeta, project_id: "p1", rel_path: "src/auth.ts" },
         },
       ]),
@@ -791,7 +781,6 @@ describe("WorkspaceSearcher coverage expansion (#72)", () => {
         {
           chunkId: "auth",
           score: 0.9,
-          document: "export function authenticate() {}",
           metadata: { ...baseMeta, project_id: "p1", rel_path: "src/auth.ts", start_line: 1 },
         },
       ]),
@@ -827,7 +816,6 @@ describe("WorkspaceSearcher coverage expansion (#72)", () => {
         {
           chunkId: "x",
           score: 0.9,
-          document: "x",
           metadata: { ...baseMeta, project_id: "p1", rel_path: "src/x.ts" },
         },
       ]),
@@ -837,5 +825,81 @@ describe("WorkspaceSearcher coverage expansion (#72)", () => {
     );
     const r = await searcher.search({ query: "x", coverage: true });
     expect(r.results.every((x) => x.coverageReason === null)).toBe(true);
+  });
+});
+
+describe("WorkspaceSearcher snippets from chunk_text (#587)", () => {
+  const proj = fakeProject("p1", "demo", "/tmp/demo");
+  const vec = (chunkId: string, score: number, relPath: string): VectorMatch => ({
+    chunkId,
+    score,
+    metadata: { ...baseMeta, project_id: "p1", rel_path: relPath },
+  });
+  const lexHit = (chunkId: string, relPath: string, document: string): LexicalMatch => ({
+    chunkId,
+    fileId: "f1" as never,
+    projectId: proj.id,
+    relPath,
+    startLine: 1,
+    endLine: 5,
+    kind: "function",
+    symbols: Object.freeze([]),
+    document,
+    rank: -1,
+  });
+
+  function stateWith(
+    lexical: ReadonlyArray<LexicalMatch>,
+    texts: Record<string, string>,
+  ): { state: StateStore; calls: string[][] } {
+    const calls: string[][] = [];
+    const state = {
+      ...fakeState(lexical),
+      getChunkDocuments: (ids: ReadonlyArray<string>) => {
+        calls.push([...ids]);
+        return new Map(ids.flatMap((id) => (texts[id] !== undefined ? [[id, texts[id]]] : [])));
+      },
+    } as unknown as StateStore;
+    return { state, calls };
+  }
+
+  it("vector-only hits read chunk_text; lexical hits keep their own text; missing text is empty", async () => {
+    const { state, calls } = stateWith([lexHit("both", "both.ts", "lexical body")], {
+      vonly: "stored body",
+      both: "must not be used",
+    });
+    const searcher = new WorkspaceSearcher(
+      fakeVectors([
+        vec("both", 0.9, "both.ts"),
+        vec("vonly", 0.8, "v.ts"),
+        vec("gone", 0.7, "g.ts"),
+      ]),
+      fakeEmbeddings(),
+      fakeDiscovery([proj]),
+      state,
+    );
+    const r = await searcher.search({ query: "foo" });
+    const byPath = new Map(r.results.map((x) => [x.relPath, x.snippet]));
+    expect(byPath.get("both.ts")).toBe("lexical body");
+    expect(byPath.get("v.ts")).toBe("stored body");
+    // Out of sync with SQLite: the hit stays, with an empty snippet.
+    expect(byPath.get("g.ts")).toBe("");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.sort()).toEqual(["gone", "vonly"]);
+  });
+
+  it("asks once per search, for at most `limit` ids", async () => {
+    const { state, calls } = stateWith([], {});
+    const matches = Array.from({ length: 30 }, (_, i) => vec(`c${i}`, 1 - i / 100, `f${i}.ts`));
+    const searcher = new WorkspaceSearcher(
+      fakeVectors(matches),
+      fakeEmbeddings(),
+      fakeDiscovery([proj]),
+      state,
+    );
+    const r = await searcher.search({ query: "foo", limit: 5 });
+    expect(r.results).toHaveLength(5);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.length).toBeLessThanOrEqual(5);
   });
 });
