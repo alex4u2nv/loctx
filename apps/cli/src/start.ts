@@ -27,6 +27,7 @@ import {
   loadConfig,
   looksLikeFdExhaustion,
   nofileBumpHint,
+  POWER_RECHECK_MS,
   type Project,
   type Runtime,
   readPackageVersion,
@@ -171,9 +172,10 @@ export async function start(bootConfig: Config, options: StartOptions): Promise<
   // into the new enabled-by-default analyzers over an existing index).
   // Non-blocking; the missing-enrichment query is cheap once caught up, so
   // this is a no-op on a fully-analyzed index. Newly-indexed files are
-  // covered by the indexer hook, not here.
+  // covered by the indexer hook, not here. Tagged background: the queue
+  // holds these tasks while on battery with on_battery=defer (#590).
   void runtime
-    .backfillAnalyzers()
+    .backfillAnalyzers(undefined, { background: true })
     .catch((err: unknown) =>
       console.error(`[loctx analyzers] startup backfill failed: ${errorMessage(err)}`),
     );
@@ -366,7 +368,18 @@ function startReconciliation(
         `[loctx reconcile] backing off after ${consecutiveFailures} failure(s); next attempt in ~${minutes}m`,
       );
     }
-    sched.schedule(delay, () => run("periodic"));
+    sched.schedule(delay, periodicTick);
+  };
+
+  // Battery gate (#590): a deferral re-checks every POWER_RECHECK_MS (or
+  // sooner on a short interval) and touches neither the failure backoff
+  // nor the verify clock. The startup pass is never gated.
+  const periodicTick = (): void => {
+    void runtime.backgroundGate.allow("periodic reconcile").then((ok) => {
+      if (sched.isStopped() || baseMs() <= 0) return;
+      if (ok) run("periodic");
+      else sched.schedule(Math.min(POWER_RECHECK_MS, Math.max(baseMs(), 1_000)), periodicTick);
+    });
   };
 
   const run = (label: string): void => {
@@ -466,6 +479,12 @@ function startMaintenance(runtime: Runtime, config: Config): () => void {
         `[loctx compact] reconcile in flight; deferring compaction ~${Math.round(BUSY_RETRY_MS / 60_000)}m`,
       );
       schedule(BUSY_RETRY_MS);
+      return;
+    }
+    // Battery gate (#590). Admin / API compaction calls compactVectors()
+    // directly and is never deferred.
+    if (!(await runtime.backgroundGate.allow("auto-compaction"))) {
+      schedule(POWER_RECHECK_MS);
       return;
     }
     const startedAt = Date.now();

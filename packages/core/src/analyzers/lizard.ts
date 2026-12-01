@@ -21,7 +21,7 @@
  * parse. We keep the columns we use and ignore the rest.
  */
 
-import { execFileAsync as exec } from "../proc.js";
+import { execFileBackground } from "../proc.js";
 import { detectCommand } from "./rule-pack.js";
 
 /** Bumped to 2 in #598: v1 rows were stored empty by the old parser. */
@@ -67,7 +67,7 @@ export async function runLizard(
   // The `signal` is wired through to Node's child_process so an aborted
   // task SIGTERMs the lizard child instead of letting it churn until
   // the internal 30s timeout (#197).
-  const { stdout } = await exec(command, ["--csv", filePath], {
+  const { stdout } = await execFileBackground(command, ["--csv", filePath], {
     timeout: 30_000,
     ...(signal !== undefined ? { signal } : {}),
   });

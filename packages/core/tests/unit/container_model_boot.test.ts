@@ -59,6 +59,7 @@ function localConfig(model: string) {
       model,
       normalize: true,
       idleUnloadMinutes: 10,
+      threads: 0,
     }),
   });
 }

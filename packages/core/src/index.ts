@@ -26,6 +26,7 @@ export * from "./models.js";
 export * from "./network.js";
 export * from "./paths.js";
 export * from "./pkg-version.js";
+export * from "./power.js";
 export * from "./retrieval/index.js";
 export * from "./storage/index.js";
 export * from "./tool-inputs.js";

@@ -14,3 +14,4 @@ export {
   type EmbeddingUseCase,
   findModel,
 } from "./registry.js";
+export { resolveEmbeddingThreads } from "./threads.js";

@@ -121,3 +121,68 @@ describe("HealthScheduler", () => {
     expect(s.pending()).toBe(0);
   });
 });
+
+describe("HealthScheduler battery gate (#590)", () => {
+  it("a gate resolving false defers the run, re-arms after deferMs, and runs once it allows", async () => {
+    const runs: string[] = [];
+    let allow = false;
+    const gate = vi.fn(async () => allow);
+    const s = new HealthScheduler(
+      async (p) => {
+        runs.push(p.id);
+      },
+      { quietMs: 100, gate, deferMs: 1_000 },
+    );
+    s.schedule(demo);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(gate).toHaveBeenCalledTimes(1);
+    expect(runs).toEqual([]);
+    expect(s.pending()).toBe(1); // deferred still counts
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(gate).toHaveBeenCalledTimes(2);
+    expect(runs).toEqual([]);
+    allow = true;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(gate).toHaveBeenCalledTimes(3);
+    expect(runs).toEqual(["p1"]);
+    expect(s.pending()).toBe(0);
+  });
+
+  it("a schedule() during a deferral restarts the quiet window", async () => {
+    const runs: string[] = [];
+    let allow = false;
+    const s = new HealthScheduler(
+      async (p) => {
+        runs.push(p.id);
+      },
+      { quietMs: 100, gate: async () => allow, deferMs: 1_000 },
+    );
+    s.schedule(demo);
+    await vi.advanceTimersByTimeAsync(100);
+    allow = true;
+    s.schedule(demo); // replaces the 1 s re-arm with a 100 ms quiet window
+    await vi.advanceTimersByTimeAsync(100);
+    expect(runs).toEqual(["p1"]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(runs).toEqual(["p1"]);
+  });
+
+  it("dispose() during a deferral drops the re-armed timer", async () => {
+    const runs: string[] = [];
+    const gate = vi.fn(async () => false);
+    const s = new HealthScheduler(
+      async (p) => {
+        runs.push(p.id);
+      },
+      { quietMs: 100, gate, deferMs: 1_000 },
+    );
+    s.schedule(demo);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(s.pending()).toBe(1);
+    await s.dispose();
+    expect(s.pending()).toBe(0);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(gate).toHaveBeenCalledTimes(1);
+    expect(runs).toEqual([]);
+  });
+});

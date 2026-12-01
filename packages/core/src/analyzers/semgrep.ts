@@ -22,7 +22,7 @@
  * names, `start_line`/`end_line` instead of nested `start.line`.
  */
 
-import { execFileAsync as exec } from "../proc.js";
+import { execFileBackground } from "../proc.js";
 import {
   capFindings,
   detectCommand,
@@ -80,7 +80,7 @@ export async function runSemgrep(
   // `signal` wires the queue's per-task abort through to the child
   // process so a timeout actually kills semgrep instead of letting it
   // keep running off-thread (#197).
-  const { stdout } = await exec(opts.command, args, {
+  const { stdout } = await execFileBackground(opts.command, args, {
     timeout: opts.timeoutMs ?? 30_000,
     maxBuffer: 16 * 1024 * 1024,
     ...(signal !== undefined ? { signal } : {}),

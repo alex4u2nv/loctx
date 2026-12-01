@@ -110,3 +110,41 @@ describe("embedding.idleUnloadMinutes (#588)", () => {
     expect(validatePatch({ [key]: 1441 })).toHaveLength(1);
   });
 });
+
+describe("embedding.threads and resources.onBattery (#590)", () => {
+  it("are in the schema with the same defaults as loadConfig", () => {
+    expect(getField("embedding.threads")).toMatchObject({
+      yamlPath: ["embedding", "threads"],
+      type: "int",
+      default: 0,
+      min: 0,
+      max: 256,
+    });
+    expect(getField("resources.onBattery")).toMatchObject({
+      yamlPath: ["resources", "on_battery"],
+      type: "enum",
+      default: "defer",
+      enumValues: ["defer", "normal"],
+    });
+    const tmp = mkTmpDir("loctx-schema-");
+    const saved = { data: process.env["LOCTX_DATA_DIR"], cfg: process.env["LOCTX_CONFIG_DIR"] };
+    process.env["LOCTX_DATA_DIR"] = join(tmp, "data");
+    process.env["LOCTX_CONFIG_DIR"] = join(tmp, "cfg");
+    try {
+      const config = loadConfig({ configPath: join(tmp, "missing.yaml") });
+      expect(getField("embedding.threads")?.default).toBe(config.embedding.threads);
+      expect(getField("resources.onBattery")?.default).toBe(config.resources.onBattery);
+    } finally {
+      restoreEnv("LOCTX_DATA_DIR", saved.data);
+      restoreEnv("LOCTX_CONFIG_DIR", saved.cfg);
+      rmTmpDir(tmp);
+    }
+  });
+
+  it("validatePatch rejects an out-of-range thread count and an unknown on_battery mode", () => {
+    expect(validatePatch({ "embedding.threads": 8 })).toHaveLength(0);
+    expect(validatePatch({ "embedding.threads": 257 })).toHaveLength(1);
+    expect(validatePatch({ "resources.onBattery": "normal" })).toHaveLength(0);
+    expect(validatePatch({ "resources.onBattery": "sometimes" })).toHaveLength(1);
+  });
+});

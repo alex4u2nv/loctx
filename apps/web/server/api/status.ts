@@ -48,6 +48,7 @@ export function mountStatus(app: Hono, config: Config, getRuntime: () => Promise
       running: 0,
       completed: 0,
       failures: 0,
+      deferred: 0,
       lastRunAt: null as string | null,
     };
     let maintenance = {

@@ -158,6 +158,7 @@ embedding:
   model: Xenova/all-MiniLM-L6-v2
   normalize: true
   idle_unload_minutes: 10   # release the model when idle; 0 = never
+  threads: 0                # ONNX threads; 0 = half the cores
 
 watcher:
   debounce_ms: 500
@@ -170,6 +171,9 @@ reconciliation:
   run_on_start: true
   interval_seconds: 600
   verify_interval_hours: 24   # periodic passes trust size + mtime; one pass per day re-hashes
+
+resources:
+  on_battery: defer   # defer: background upkeep waits for mains; normal: run as on mains
 ```
 
 `loctx config show` prints the effective merged config with the source of each leaf. Storage paths resolve via [`env-paths`](https://github.com/sindresorhus/env-paths); see [docs/PRIVACY.md](docs/PRIVACY.md) for the table and uninstall procedure.
