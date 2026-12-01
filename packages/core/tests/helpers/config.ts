@@ -37,7 +37,11 @@ export function makeTestConfig(
     watcher: Object.freeze({ debounceMs: 0 }),
     daemon: Object.freeze({ port: 0, hostname: "localhost" }),
     retrieval: Object.freeze({ mode: "hybrid", rrfK: 60 }),
-    reconciliation: Object.freeze({ runOnStart: false, intervalSeconds: 0 }),
+    reconciliation: Object.freeze({
+      runOnStart: false,
+      intervalSeconds: 0,
+      verifyIntervalHours: 24,
+    }),
     discovery: Object.freeze({ extraMarkers: Object.freeze<string[]>([]), maxDepth: 4 }),
     analyzers: Object.freeze({
       backgroundEnabled: false,

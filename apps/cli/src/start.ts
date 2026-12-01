@@ -339,6 +339,17 @@ function startReconciliation(
   const baseMs = (): number => config.reconciliation.intervalSeconds * 1000;
   const MAX_BACKOFF_MS = 60 * 60 * 1000;
   let consecutiveFailures = 0;
+  // Stat fast path (#585): periodic passes trust size + mtime and skip
+  // unchanged files without reading them. A hashing ("verify") pass still
+  // runs at startup and whenever the last one is older than
+  // `reconciliation.verify_interval_hours` (read live for hot-reload;
+  // 0 = hash on every pass).
+  let lastVerifiedAt: number | null = null;
+  const shouldTrustStat = (label: string): boolean => {
+    const verifyMs = config.reconciliation.verifyIntervalHours * 60 * 60 * 1000;
+    if (label !== "periodic" || verifyMs <= 0 || lastVerifiedAt === null) return false;
+    return Date.now() - lastVerifiedAt < verifyMs;
+  };
   const sched = makeRescheduler();
 
   const nextDelayMs = (): number => {
@@ -365,12 +376,15 @@ function startReconciliation(
     // (#155). 6 random hex chars is plenty for human eyeballs.
     const traceId = Math.random().toString(16).slice(2, 8);
     const startedAt = Date.now();
+    const trustStat = shouldTrustStat(label);
     console.error(
-      `[loctx reconcile ${traceId}] ${label} starting (${orderedProjects.length} project(s))`,
+      `[loctx reconcile ${traceId}] ${label} starting (${orderedProjects.length} project(s), ` +
+        `${trustStat ? "stat fast path" : "content hash"})`,
     );
     runtime.reconciler
-      .reconcileAll(orderedProjects)
+      .reconcileAll(orderedProjects, { trustStat })
       .then((summaries) => {
+        if (!trustStat) lastVerifiedAt = startedAt;
         // `rebuild_pending_at` clearing moved into `reconcileProject`
         // itself so each project's flag clears the moment that project
         // finishes — surviving a mid-batch daemon kill. Used to live

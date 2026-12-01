@@ -11,7 +11,8 @@
  *      one transaction (chunks, FTS rows, symbol_refs, vectors).
  *   2. Re-walk — the indexer's normal `indexProject` is invoked to pick
  *      up new + modified files. Unchanged files no-op via the existing
- *      content-sha guard.
+ *      content-sha guard, or — on `trustStat` passes — via a size +
+ *      mtime match that never opens the file (#585).
  *   3. Stamp — `last_reconciled_at` on the project row is updated so
  *      `loctx doctor` and the MCP `workspace_status` payload can show
  *      drift.
@@ -141,7 +142,17 @@ export class Reconciler {
    * but global excludes (`~/.gitignore_global`) and rule changes made
    * while the daemon was offline only land here.
    */
-  async reconcileProject(project: Project): Promise<ReconciliationSummary> {
+  async reconcileProject(
+    project: Project,
+    options: {
+      /**
+       * Skip files whose size + mtime match their row without hashing
+       * (#585). Meant for the daemon's frequent periodic passes; leave
+       * unset for the passes that must catch every content change.
+       */
+      trustStat?: boolean;
+    } = {},
+  ): Promise<ReconciliationSummary> {
     const started = performance.now();
 
     let pruned = 0;
@@ -167,6 +178,7 @@ export class Reconciler {
     this._currentProjectIndexed = 0;
     this._currentProjectTotal = null;
     const indexSummary = await this.indexer.indexProject(project, {
+      ...(options.trustStat === true ? { trustStat: true } : {}),
       onProgress: (e) => {
         this._currentProjectIndexed = e.indexed;
         this._currentProjectTotal = e.total;
@@ -196,7 +208,7 @@ export class Reconciler {
 
   async reconcileAll(
     projects: ReadonlyArray<Project>,
-    options: { concurrency?: number } = {},
+    options: { concurrency?: number; trustStat?: boolean } = {},
   ): Promise<ReadonlyArray<ReconciliationSummary>> {
     // Live status: flip running=true for the duration so /api/status can
     // tell the UI that search results may be incomplete during the pass.
@@ -223,7 +235,10 @@ export class Reconciler {
         // even if not strictly ordered.
         this._currentProjectName = project.name;
         this._currentProjectId = project.id;
-        out[i] = await this.reconcileProject(project);
+        out[i] = await this.reconcileProject(
+          project,
+          options.trustStat === true ? { trustStat: true } : {},
+        );
         this._completed += 1;
       });
     } finally {

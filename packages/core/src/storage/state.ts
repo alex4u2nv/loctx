@@ -2,7 +2,7 @@
  * SQLite-backed state for projects, files, chunks, and collection identity.
  */
 
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import Database from "better-sqlite3";
 import {
@@ -143,6 +143,20 @@ function capLogField(value: string | null): string | null {
   return `${value.slice(0, MCP_LOG_FIELD_MAX)}\n…[truncated ${value.length - MCP_LOG_FIELD_MAX} chars]`;
 }
 
+/** WAL size cap applied after each checkpoint (#582). Mirrors state.sql. */
+const WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024;
+/** `maintain()` vacuums once free pages exceed this share of the file. */
+const VACUUM_FREE_RATIO = 0.2;
+
+export interface StateMaintenanceResult {
+  /** Database + WAL bytes before the pass. */
+  readonly beforeBytes: number;
+  readonly afterBytes: number;
+  readonly vacuumed: boolean;
+  /** Enrichment rows removed because their file row was gone. */
+  readonly orphanEnrichments: number;
+}
+
 export class StateStore {
   private readonly db: Database.Database;
   private readonly stmts = new Map<string, Database.Statement>();
@@ -152,11 +166,65 @@ export class StateStore {
     this.db = new Database(path);
     this.db.exec(QUERIES["pragma_enable_foreign_keys"] ?? "PRAGMA foreign_keys = ON");
     this.db.exec(QUERIES["pragma_journal_wal"] ?? "PRAGMA journal_mode = WAL");
+    this.db.exec(
+      QUERIES["pragma_journal_size_limit"] ?? `PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES}`,
+    );
+    this.db.exec(QUERIES["pragma_synchronous_normal"] ?? "PRAGMA synchronous = NORMAL");
     this.migrate();
   }
 
   close(): void {
+    // Fold the WAL back into the main file and truncate it so a stopped
+    // daemon leaves no multi-hundred-MB sidecar behind (#582). Best
+    // effort: a second connection (stdio MCP, CLI) can keep the
+    // checkpoint from completing, and close must still succeed.
+    try {
+      this.db.pragma("wal_checkpoint(TRUNCATE)");
+    } catch {
+      // busy or read-only — nothing to reclaim this time
+    }
     this.db.close();
+  }
+
+  /**
+   * Periodic upkeep (#582, #583), run from the daemon's maintenance pass:
+   *
+   *   1. sweep enrichment rows whose file no longer exists,
+   *   2. `VACUUM` when more than {@link VACUUM_FREE_RATIO} of the file is
+   *      free pages (deletes never shrink the file on their own),
+   *   3. `PRAGMA optimize` + a truncating WAL checkpoint.
+   *
+   * Synchronous like everything else on better-sqlite3: a `VACUUM`
+   * rewrites the whole database and blocks the event loop while it
+   * runs, which is why it is threshold-gated and belongs in the
+   * maintenance window rather than on a write path.
+   */
+  maintain(): StateMaintenanceResult {
+    const beforeBytes = this.diskBytes();
+    const orphanEnrichments = this.write("delete_orphan_file_enrichments").changes;
+    const pages = Number(this.db.pragma("page_count", { simple: true }));
+    const free = Number(this.db.pragma("freelist_count", { simple: true }));
+    const vacuumed = pages > 0 && free / pages > VACUUM_FREE_RATIO;
+    if (vacuumed) this.db.exec("VACUUM");
+    this.db.pragma("optimize");
+    this.db.pragma("wal_checkpoint(TRUNCATE)");
+    return Object.freeze({
+      beforeBytes,
+      afterBytes: this.diskBytes(),
+      vacuumed,
+      orphanEnrichments,
+    });
+  }
+
+  /** On-disk size of the database plus its WAL sidecar, in bytes. */
+  diskBytes(): number {
+    return [this.path, `${this.path}-wal`].reduce((total, file) => {
+      try {
+        return total + statSync(file).size;
+      } catch {
+        return total; // no WAL right after a truncating checkpoint
+      }
+    }, 0);
   }
 
   // ---- internals ------------------------------------------------------
@@ -391,6 +459,7 @@ export class StateStore {
       this.write("delete_chunks_for_project", [id]);
       this.write("delete_symbol_refs_for_project", [id]);
       this.write("delete_file_links_for_project", [id]);
+      this.write("delete_file_enrichments_for_project", [id]);
       this.write("delete_files_for_project", [id]);
       this.write("delete_project_health_for_project", [id]);
       this.write("delete_project", [id]);
@@ -413,6 +482,7 @@ export class StateStore {
       this.write("delete_chunks_for_project", [id]);
       this.write("delete_symbol_refs_for_project", [id]);
       this.write("delete_file_links_for_project", [id]);
+      this.write("delete_file_enrichments_for_project", [id]);
       this.write("delete_files_for_project", [id]);
       this.write("delete_project_health_for_project", [id]);
     });
@@ -666,6 +736,7 @@ export class StateStore {
       this.write("delete_chunks_fts_for_file", [file.fileId]);
       this.write("delete_chunks_for_file", [file.fileId]);
       this.write("delete_symbol_refs_for_file", [file.fileId]);
+      this.write("delete_file_enrichments_for_file", [file.fileId]);
       this.write("delete_file", [projectId, relPath]);
     });
     tx();

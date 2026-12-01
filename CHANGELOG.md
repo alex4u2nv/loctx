@@ -4,6 +4,27 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Periodic reconcile no longer re-reads the workspace (#585): passes
+  skip files whose size and mtime match the index without opening
+  them. Startup and one pass every
+  `reconciliation.verify_interval_hours` (default 24, 0 = always hash)
+  still hash contents; watcher events and `loctx index` always do.
+- The maintenance pass (auto-compaction, the admin "compact" button)
+  now also maintains SQLite (#582): sweeps orphaned rows, runs `VACUUM`
+  when more than 20% of the file is free pages, and truncates the WAL.
+  Reported bytes freed cover vectors and SQLite together.
+
+### Fixed
+
+- SQLite WAL growth (#582): the WAL is capped at 64 MB and truncated on
+  clean shutdown; it previously kept its high-water size indefinitely.
+- Deleting a file or project now removes its analyzer enrichment rows
+  (#583); existing orphans are swept by the next maintenance pass.
+- The watcher reuses its cached ignore filter for each file event
+  instead of rebuilding it from the ignore files every time (#584).
+
 ## [0.7.0] - 2026-09-30
 
 ### Added

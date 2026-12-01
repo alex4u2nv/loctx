@@ -168,6 +168,7 @@ daemon:
 reconciliation:
   run_on_start: true
   interval_seconds: 600
+  verify_interval_hours: 24   # periodic passes trust size + mtime; one pass per day re-hashes
 ```
 
 `loctx config show` prints the effective merged config with the source of each leaf. Storage paths resolve via [`env-paths`](https://github.com/sindresorhus/env-paths); see [docs/PRIVACY.md](docs/PRIVACY.md) for the table and uninstall procedure.

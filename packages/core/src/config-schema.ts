@@ -188,6 +188,16 @@ export const CONFIG_SCHEMA: ReadonlyArray<SectionSchema> = Object.freeze([
         min: 0,
         max: 86_400,
       },
+      {
+        key: "reconciliation.verifyIntervalHours",
+        yamlPath: ["reconciliation", "verify_interval_hours"],
+        label: "verify_interval_hours",
+        help: "Periodic passes skip files whose size and mtime are unchanged; every this many hours one pass re-hashes contents instead (0 = hash on every pass).",
+        type: "int",
+        default: 24,
+        min: 0,
+        max: 720,
+      },
     ],
   },
   {

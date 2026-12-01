@@ -141,3 +141,6 @@ daemon running.
 - `docs/audits/2026-07-17-lancedb-write-coordination.md` — design for
   unblocking indexing concurrency + the ANN index trigger (#447).
   Implementation split into #488–#491.
+- `docs/audits/2026-11-28-footprint-and-lifecycle.md` — disk/CPU/memory
+  baseline and the project sleep/archive model. Epic #577, stories
+  #578–#581.
