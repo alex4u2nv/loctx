@@ -4,13 +4,23 @@
  * into their own transport.
  */
 
+export { ToolBackend, type ToolBackendOptions } from "./backend.js";
+export {
+  type BridgeTarget,
+  BridgeTransportError,
+  bridgeTargetFrom,
+  DaemonBridge,
+  isBridgeTransportError,
+} from "./bridge.js";
 export {
   ADMIN_TOOL_DEFINITION,
   type AdminAction,
   type AdminInput,
   type AdminOptions,
   type AdminOutput,
+  dispatchToolCall,
   type IndexHealth,
+  listToolsResult,
   type RefreshInput,
   type RefreshOutput,
   registerTools,
@@ -20,4 +30,5 @@ export {
   TOOL_DEFINITIONS,
   ToolError,
   tools,
+  withProcessFaults,
 } from "./registry.js";

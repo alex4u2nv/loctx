@@ -2,8 +2,15 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Runtime, SearchResponse } from "@loctx/core";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it } from "vitest";
-import { ADMIN_TOOL_DEFINITION, TOOL_DEFINITIONS, ToolError, tools } from "../src/registry.js";
+import {
+  ADMIN_TOOL_DEFINITION,
+  TOOL_DEFINITIONS,
+  ToolError,
+  tools,
+  withProcessFaults,
+} from "../src/registry.js";
 
 // ---- minimal stubs --------------------------------------------------
 
@@ -1035,5 +1042,28 @@ describe("tools.admin", () => {
     });
     if (out.action !== "set_config") throw new Error("wrong action");
     expect(out.reloaded).toBe(false);
+  });
+});
+
+describe("withProcessFaults (#589)", () => {
+  const faults = { total: 1, unique: 1, lastAt: null, recent: [] };
+  const ok = (text: string): CallToolResult => ({ content: [{ type: "text", text }] });
+
+  it("appends processFaults last to a workspace_status payload", () => {
+    const out = withProcessFaults("workspace_status", ok('{"a":1,"b":2}'), faults);
+    const first = out.content[0];
+    const text = first?.type === "text" ? first.text : "";
+    expect(text).toBe(JSON.stringify({ a: 1, b: 2, processFaults: faults }, null, 2));
+  });
+
+  it("leaves non-status, isError, and unparsable results untouched", () => {
+    const search = ok('{"results":[]}');
+    expect(withProcessFaults("search_workspace", search, faults)).toBe(search);
+    const failed: CallToolResult = { ...ok("boom"), isError: true };
+    expect(withProcessFaults("workspace_status", failed, faults)).toBe(failed);
+    const garbled = ok("not json");
+    expect(withProcessFaults("workspace_status", garbled, faults)).toBe(garbled);
+    const scalar = ok("42");
+    expect(withProcessFaults("workspace_status", scalar, faults)).toBe(scalar);
   });
 });

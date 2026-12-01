@@ -6,6 +6,17 @@
 
 ### Changed
 
+- `loctx-mcp` (stdio) bridges to a running daemon (#589). When the
+  data dir's lockfile names a daemon with an HTTP port, `tools/list`
+  and `tools/call` are forwarded to its `/mcp` endpoint, so a stdio
+  session loads no embedding model and opens no StateStore or LanceDB
+  handle next to the daemon. With no daemon, the local runtime is now
+  built on the first tool call instead of at connect. A call that hits
+  a restarting daemon waits up to 10 s, retries once, then falls back
+  to a local runtime; a daemon that reappears takes over on the next
+  call. Bridged calls are logged by the daemon only. Relative `path`
+  arguments resolve against the stdio process's cwd in both modes.
+  `LOCTX_MCP_BRIDGE=0` forces standalone mode. See `docs/MCP.md`.
 - Chunk text is stored once (#587), in a new SQLite `chunk_text` table.
   The Lance vector table drops its `document` column in place on first
   open (no re-embedding, no table copy), and `chunks_fts` becomes a

@@ -39,7 +39,13 @@ import {
   writeConfigPatch,
 } from "@loctx/core";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import {
+  CallToolRequestSchema,
+  type CallToolResult,
+  ListToolsRequestSchema,
+  type ListToolsResult,
+} from "@modelcontextprotocol/sdk/types.js";
+import type { ProcessFaultSnapshot } from "./process-faults.js";
 import { ADMIN_TOOL_DEFINITION, TOOL_DEFINITIONS } from "./tool-definitions.js";
 import type {
   AdminAction,
@@ -591,10 +597,121 @@ function isToolName(name: string): name is ToolName {
   return name in TOOL_HANDLERS;
 }
 
+/** The `tools/list` result: the seven tools, plus `admin_workspace` when enabled. */
+export function listToolsResult(adminEnabled: boolean): ListToolsResult {
+  const defs: ReadonlyArray<{ name: string; description: string; inputSchema: unknown }> =
+    adminEnabled ? [...TOOL_DEFINITIONS, ADMIN_TOOL_DEFINITION] : TOOL_DEFINITIONS;
+  return {
+    tools: defs.map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema as ListToolsResult["tools"][number]["inputSchema"],
+    })),
+  };
+}
+
+/**
+ * Add the stdio process's swallowed-fault snapshot to a `workspace_status`
+ * result (#452). Parses the text block, appends `processFaults` as the last
+ * key and re-stringifies with the 2-space indent every tool uses. Shared by
+ * local dispatch and the daemon bridge (#589) so both modes emit the same
+ * bytes. Non-status, error, and unparsable results pass through untouched.
+ */
+export function withProcessFaults(
+  name: string,
+  result: CallToolResult,
+  faults: ProcessFaultSnapshot,
+): CallToolResult {
+  if (name !== "workspace_status" || result.isError === true) return result;
+  const [first, ...rest] = result.content;
+  if (first?.type !== "text" || rest.length > 0) return result;
+  let payload: unknown;
+  try {
+    payload = JSON.parse(first.text);
+  } catch {
+    return result;
+  }
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return result;
+  const text = JSON.stringify({ ...payload, processFaults: faults }, null, 2);
+  return { ...result, content: [{ ...first, text }] };
+}
+
+/**
+ * One `tools/call` against a local runtime: dispatch, serialize, and record
+ * the request-log + usage rows. Handler errors come back as an `isError`
+ * result, never as a thrown error.
+ */
+export async function dispatchToolCall(
+  runtime: Runtime,
+  name: string,
+  args: unknown,
+  options: AdminOptions,
+): Promise<CallToolResult> {
+  const adminEnabled = runtime.config.mcp?.adminEnabled === true;
+  const startedAt = Date.now();
+  try {
+    // admin_workspace is dispatched separately so it stays unreachable
+    // (404-equivalent) unless explicitly enabled, even if a client guesses
+    // the name without it appearing in tools/list.
+    if (name === "admin_workspace") {
+      if (!adminEnabled) {
+        throw new ToolError(
+          "admin_workspace is disabled — set mcp.admin_enabled: true in config to allow LLM-driven administration",
+        );
+      }
+      const adminResult = await tools.admin(runtime, args, options);
+      const adminText = JSON.stringify(adminResult, null, 2);
+      recordMcpRequest(runtime, name, args, {
+        responseJson: adminText,
+        error: null,
+        ok: true,
+        elapsedMs: Date.now() - startedAt,
+      });
+      return { content: [{ type: "text" as const, text: adminText }] };
+    }
+    if (!isToolName(name)) throw new ToolError(`Unknown tool: ${name}`);
+    const handlerResult = await TOOL_HANDLERS[name](runtime, args);
+    const plain: CallToolResult = {
+      content: [{ type: "text" as const, text: JSON.stringify(handlerResult, null, 2) }],
+    };
+    // Surface swallowed process faults on workspace_status when the
+    // stdio server injected a tracker (#452). Kept out of the pure
+    // handler so the web transport stays unaffected.
+    const result =
+      options.processFaults !== undefined
+        ? withProcessFaults(name, plain, options.processFaults())
+        : plain;
+    const first = result.content[0];
+    const text = first?.type === "text" ? first.text : "";
+    const elapsedMs = Date.now() - startedAt;
+    recordMcpRequest(runtime, name, args, {
+      responseJson: text,
+      error: null,
+      ok: true,
+      elapsedMs,
+    });
+    recordUsageValue(runtime, name, handlerResult, elapsedMs);
+    return result;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    recordMcpRequest(runtime, name, args, {
+      responseJson: null,
+      error: message,
+      ok: false,
+      elapsedMs: Date.now() - startedAt,
+    });
+    return {
+      isError: true,
+      content: [{ type: "text" as const, text: message }],
+    };
+  }
+}
+
 /**
  * Wire ``tools/list`` and ``tools/call`` onto an MCP {@link Server} so it
- * dispatches into the pure handlers above. Used by both the stdio binary
- * and the SSE route — they share this single registry.
+ * dispatches into the pure handlers above. Used by the daemon's HTTP
+ * transport; the stdio binary goes through {@link listToolsResult} /
+ * {@link dispatchToolCall} via its backend selector (#589).
  *
  * `options.reloadConfig`, when supplied, lets the privileged
  * `admin_workspace` tool hot-reload config after a `set_config` write (the
@@ -603,75 +720,10 @@ function isToolName(name: string): name is ToolName {
  */
 export function registerTools(server: Server, runtime: Runtime, options: AdminOptions = {}): void {
   const adminEnabled = runtime.config.mcp?.adminEnabled === true;
-
-  server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const defs: ReadonlyArray<{ name: string; description: string; inputSchema: unknown }> =
-      adminEnabled ? [...TOOL_DEFINITIONS, ADMIN_TOOL_DEFINITION] : TOOL_DEFINITIONS;
-    return {
-      tools: defs.map((tool) => ({
-        name: tool.name,
-        description: tool.description,
-        inputSchema: tool.inputSchema,
-      })),
-    };
-  });
-
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args } = request.params;
-    const startedAt = Date.now();
-    try {
-      // admin_workspace is dispatched separately so it stays unreachable
-      // (404-equivalent) unless explicitly enabled, even if a client guesses
-      // the name without it appearing in tools/list.
-      if (name === "admin_workspace") {
-        if (!adminEnabled) {
-          throw new ToolError(
-            "admin_workspace is disabled — set mcp.admin_enabled: true in config to allow LLM-driven administration",
-          );
-        }
-        const adminResult = await tools.admin(runtime, args, options);
-        const adminText = JSON.stringify(adminResult, null, 2);
-        recordMcpRequest(runtime, name, args, {
-          responseJson: adminText,
-          error: null,
-          ok: true,
-          elapsedMs: Date.now() - startedAt,
-        });
-        return { content: [{ type: "text" as const, text: adminText }] };
-      }
-      if (!isToolName(name)) throw new ToolError(`Unknown tool: ${name}`);
-      const handlerResult = await TOOL_HANDLERS[name](runtime, args);
-      // Surface swallowed process faults on workspace_status when the
-      // stdio server injected a tracker (#452). Kept out of the pure
-      // handler so the web transport stays unaffected.
-      const result =
-        name === "workspace_status" && options.processFaults !== undefined
-          ? { ...handlerResult, processFaults: options.processFaults() }
-          : handlerResult;
-      const text = JSON.stringify(result, null, 2);
-      const elapsedMs = Date.now() - startedAt;
-      recordMcpRequest(runtime, name, args, {
-        responseJson: text,
-        error: null,
-        ok: true,
-        elapsedMs,
-      });
-      recordUsageValue(runtime, name, result, elapsedMs);
-      return { content: [{ type: "text" as const, text }] };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      recordMcpRequest(runtime, name, args, {
-        responseJson: null,
-        error: message,
-        ok: false,
-        elapsedMs: Date.now() - startedAt,
-      });
-      return {
-        isError: true,
-        content: [{ type: "text" as const, text: message }],
-      };
-    }
-  });
+  server.setRequestHandler(ListToolsRequestSchema, async () => listToolsResult(adminEnabled));
+  server.setRequestHandler(CallToolRequestSchema, (request) =>
+    dispatchToolCall(runtime, request.params.name, request.params.arguments, options),
+  );
 }
 
 /**

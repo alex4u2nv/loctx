@@ -56,8 +56,32 @@ also have agents launch `loctx-mcp` directly when they prefer stdio.
 ## Stdio: `loctx-mcp`
 
 `loctx-mcp` is a single binary that speaks MCP on stdin/stdout. The
-agent spawns it; loctx dies when the agent's connection closes. No
-shared state, no port allocation, one process per agent.
+agent spawns it; it exits when the agent's connection closes. No port
+allocation, one process per agent.
+
+**Bridge mode.** When a daemon (`loctx start`) is running for the same
+data dir with its web server up, `loctx-mcp` forwards `tools/list` and
+`tools/call` to the daemon's `/mcp` endpoint instead of building its own
+runtime. The stdio process then loads no embedding model and opens no
+database, so N agent sessions add no model copies and no extra writers.
+Results are the daemon's, with three intended differences from
+standalone mode: `indexHealth.reconciling` reports the daemon's real
+state instead of `"unknown"`, `admin_workspace set_config` hot-reloads
+(`reloaded: true`), and `admin_workspace` visibility follows the
+daemon's `mcp.admin_enabled`. `workspace_status.processFaults` still
+describes the stdio process. Relative `path` arguments are resolved
+against the stdio process's working directory before forwarding.
+
+**Standalone mode.** With no daemon, or a daemon started with
+`--no-web`, `loctx-mcp` builds a local runtime on the first tool call
+(`tools/list` never builds one). If the daemon goes away mid-session,
+the next call waits up to 10 s for it to come back (as during
+`loctx restart`), then falls back to a local runtime; when a daemon
+reappears, the next call goes back to it and the local runtime is
+closed. Either way the agent sees a normal tool result.
+
+Set `LOCTX_MCP_BRIDGE=0` in the agent's MCP server environment to force
+standalone mode.
 
 ### Claude Code
 
@@ -354,8 +378,10 @@ Practical guidance:
   binary, oversized) never reach the index and so never reach MCP.
   Audit your filtering rules — `loctx doctor` reports the active set.
 - The stdio transport (`loctx-mcp`) is process-scoped to its parent
-  agent, which is a stronger isolation than the HTTP port; prefer it
-  when feasible.
+  agent only in standalone mode. In bridge mode (a daemon is running)
+  its traffic goes to the daemon's loopback port, so its isolation is
+  the HTTP transport's. Set `LOCTX_MCP_BRIDGE=0` to keep a session
+  entirely in-process.
 
 Future hardening (not yet implemented) could include per-client tokens
 or per-tool capability gates. Until then, treat MCP access as
