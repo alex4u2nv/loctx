@@ -46,7 +46,8 @@
     "react-dom": "^19.3.0",
     "react-router-dom": "^7.18.4",
     "shiki": "^1.29.2",
-    "yaml": "catalog:"
+    "yaml": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@playwright/test": "^1.63.0",

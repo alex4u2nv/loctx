@@ -52,6 +52,7 @@
   },
   "dependencies": {
     "@loctx/core": "workspace:^",
-    "@modelcontextprotocol/sdk": "catalog:"
+    "@modelcontextprotocol/sdk": "catalog:",
+    "zod": "catalog:"
   }
 }
