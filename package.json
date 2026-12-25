@@ -51,7 +51,8 @@
       "ajv>fast-uri": "^3.1.9",
       "global-agent>semver": "^7.8.6",
       "node-abi>semver": "^7.8.6",
-      "sharp>semver": "^7.8.6"
+      "sharp>semver": "^7.8.6",
+      "source-map-js@<1.2.2": "1.2.2"
     }
   },
   "devDependencies": {
@@ -60,6 +61,6 @@
     "lefthook": "^2.1.15",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3",
-    "vitest": "^2.1.9"
+    "vitest": "^4.1.12"
   }
 }

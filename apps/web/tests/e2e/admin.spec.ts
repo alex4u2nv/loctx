@@ -285,6 +285,8 @@ test.describe("loctx admin UI", () => {
   test("projects page rebuild button hits /api/rebuild and the row enters rebuilding state", async ({
     page,
   }) => {
+    // Keep the row still while Playwright opens its scroll-sensitive menu.
+    await page.emulateMedia({ reducedMotion: "reduce" });
     await page.goto("/projects");
     const row = page.getByRole("row").filter({ hasText: "demo" }).first();
     // Rebuild now lives in the ⋮ overflow menu (idle rows).
