@@ -12,4 +12,6 @@ cpSync("src/rules", "dist/rules", { recursive: true, filter: (s) => !s.endsWith(
 mkdirSync("dist/agent-setup/skills", { recursive: true });
 cpSync("src/agent-setup/skills", "dist/agent-setup/skills", { recursive: true });
 
-console.log("copied SQL, rule, and skill assets to dist/");
+cpSync("src/tool-locks", "dist/tool-locks", { recursive: true });
+
+console.log("copied SQL, rule, skill, and analyzer lock files to dist/");

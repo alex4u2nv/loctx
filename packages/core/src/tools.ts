@@ -19,10 +19,15 @@
  * provisions the binary. lizard runs with no extra config.
  */
 
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Config } from "./config.js";
 import { execFileAsync as exec } from "./proc.js";
+import { AST_GREP_ASSETS, AST_GREP_VERSION } from "./tool-artifacts.js";
 
 const isWin = process.platform === "win32";
 
@@ -97,18 +102,24 @@ function proxyEnv(config: Config): NodeJS.ProcessEnv {
   return env;
 }
 
-/** Install (or upgrade) a Python tool (lizard, semgrep) into the managed venv. */
+const PIP_VERIFY_FLAGS = ["--require-hashes", "--only-binary=:all:"];
+
+/** Download and verify the entire Python wheel set before changing installed packages. */
 async function installPipTool(
   config: Config,
-  pkg: string,
-  binName: string,
+  name: Exclude<ToolName, "ast-grep">,
 ): Promise<ToolInstallResult> {
   const python = await findPython();
   if (python === null) {
     return {
       ok: false,
-      error: `python3 not found on PATH — ${pkg} is a Python tool; install Python 3`,
+      error: `python3 not found on PATH — ${name} is a Python tool; install Python 3`,
     };
+  }
+  const lockPath = fileURLToPath(new URL(`./tool-locks/${name}.txt`, import.meta.url));
+  const lock = await readFile(lockPath, "utf8").catch(() => "");
+  if (!lock.split("\n").some((line) => line.startsWith(`${name}==`))) {
+    return { ok: false, error: `${name}: missing pinned wheel verification metadata` };
   }
   const { venv, bin } = venvPaths(config);
   const steps: string[] = [];
@@ -126,93 +137,108 @@ async function installPipTool(
     }
   }
   const pip = resolve(bin, isWin ? "pip.exe" : "pip");
+  const options = { env: proxyEnv(config), maxBuffer: 64 * 1024 * 1024 };
+  let staging: string | undefined;
   try {
-    steps.push(`$ pip install --upgrade ${pkg}`);
-    const r = await exec(pip, ["install", "--upgrade", pkg], {
-      env: proxyEnv(config),
-      maxBuffer: 64 * 1024 * 1024,
-    });
-    steps.push(combine(r.stdout, r.stderr));
+    staging = await mkdtemp(resolve(tmpdir(), "loctx-wheels-"));
+    const requirements = ["-r", lockPath];
+    steps.push(`$ pip download --require-hashes (${name})`);
+    const download = await exec(
+      pip,
+      ["download", ...PIP_VERIFY_FLAGS, "--dest", staging, ...requirements],
+      options,
+    );
+    steps.push(combine(download.stdout, download.stderr));
+    steps.push(`$ pip install --no-index --require-hashes (${name})`);
+    const install = await exec(
+      pip,
+      [
+        "install",
+        ...PIP_VERIFY_FLAGS,
+        "--no-index",
+        "--find-links",
+        staging,
+        "--force-reinstall",
+        ...requirements,
+      ],
+      options,
+    );
+    steps.push(combine(install.stdout, install.stderr));
   } catch (err) {
     return {
       ok: false,
-      error: `pip install ${pkg} failed: ${tail(err)}`,
+      error: `could not verify or install ${name} wheels: ${tail(err)}`,
       log: combine(...steps, errLog(err)),
     };
+  } finally {
+    if (staging !== undefined) await rm(staging, { recursive: true, force: true });
   }
-  return { ok: true, command: venvBin(config, binName), log: combine(...steps) };
-}
-
-// platform-arch → ast-grep release asset (the zip bundles `ast-grep` + `sg`).
-const AST_GREP_ASSETS: Readonly<Record<string, string>> = {
-  "darwin-arm64": "app-aarch64-apple-darwin.zip",
-  "darwin-x64": "app-x86_64-apple-darwin.zip",
-  "linux-x64": "app-x86_64-unknown-linux-gnu.zip",
-  "linux-arm64": "app-aarch64-unknown-linux-gnu.zip",
-  "win32-x64": "app-x86_64-pc-windows-msvc.zip",
-};
-
-interface GhRelease {
-  readonly assets?: ReadonlyArray<{ readonly name: string; readonly browser_download_url: string }>;
+  return { ok: true, command: venvBin(config, name), log: combine(...steps) };
 }
 
 /** Fetch the prebuilt ast-grep binary into the managed tools/bin directory. */
 async function installAstGrep(config: Config): Promise<ToolInstallResult> {
   const asset = AST_GREP_ASSETS[`${process.platform}-${process.arch}`];
-  if (asset === undefined) {
-    return { ok: false, error: `no ast-grep prebuilt for ${process.platform}-${process.arch}` };
+  if (asset === undefined || !/^[a-f0-9]{64}$/.test(asset.sha256)) {
+    return {
+      ok: false,
+      error: `no pinned ast-grep verification metadata for ${process.platform}-${process.arch}`,
+    };
   }
   const binDir = resolve(config.paths.dataDir, "tools", "bin");
-  mkdirSync(binDir, { recursive: true });
   const dest = astGrepPath(config);
-  const headers = { "user-agent": "loctx" }; // GitHub API requires a UA.
-  let release: GhRelease;
+  const url = `https://github.com/ast-grep/ast-grep/releases/download/${AST_GREP_VERSION}/${asset.filename}`;
+  const steps = [`fetching ${url}`];
+  let staging: string | undefined;
   try {
-    const r = await fetch("https://api.github.com/repos/ast-grep/ast-grep/releases/latest", {
-      headers,
-    });
-    if (!r.ok) return { ok: false, error: `ast-grep release lookup: GitHub returned ${r.status}` };
-    release = (await r.json()) as GhRelease;
-  } catch (err) {
-    return { ok: false, error: `ast-grep release lookup failed: ${(err as Error).message}` };
-  }
-  const found = release.assets?.find((a) => a.name === asset);
-  if (found === undefined) {
-    return { ok: false, error: `ast-grep asset ${asset} not in the latest release` };
-  }
-  const zip = resolve(binDir, asset);
-  const steps: string[] = [`fetching ${found.browser_download_url}`];
-  try {
-    const dl = await fetch(found.browser_download_url, { headers });
+    const dl = await fetch(url, { headers: { "user-agent": "loctx" } });
     if (!dl.ok)
-      return { ok: false, error: `ast-grep download: ${dl.status}`, log: combine(...steps) };
+      return {
+        ok: false,
+        error: `ast-grep download: GitHub returned ${dl.status}`,
+        log: combine(...steps),
+      };
     const bytes = Buffer.from(await dl.arrayBuffer());
-    writeFileSync(zip, bytes);
-    steps.push(`downloaded ${bytes.length} bytes → ${zip}`);
-    const r = await exec("unzip", ["-o", zip, "-d", binDir]);
+    if (createHash("sha256").update(bytes).digest("hex") !== asset.sha256) {
+      return {
+        ok: false,
+        error: `SHA-256 checksum mismatch for ast-grep ${AST_GREP_VERSION} ${asset.filename}`,
+        log: combine(...steps),
+      };
+    }
+
+    await mkdir(binDir, { recursive: true });
+    staging = await mkdtemp(resolve(binDir, ".ast-grep-"));
+    const zip = resolve(staging, asset.filename);
+    await writeFile(zip, bytes);
+    steps.push(`verified ${bytes.length} bytes (SHA-256)`);
+    const r = await exec("unzip", ["-o", zip, "-d", staging]);
     steps.push(combine(r.stdout, r.stderr));
-    rmSync(zip, { force: true });
+    const binary = resolve(staging, basename(dest));
+    if (!existsSync(binary)) {
+      return { ok: false, error: "ast-grep binary missing after extract", log: combine(...steps) };
+    }
+    await chmod(binary, 0o755);
+    await rename(binary, dest);
+    steps.push(`installed ast-grep → ${dest}`);
+    return { ok: true, command: dest, log: combine(...steps) };
   } catch (err) {
     return {
       ok: false,
       error: `ast-grep download/extract failed: ${tail(err)}`,
       log: combine(...steps, errLog(err)),
     };
+  } finally {
+    if (staging !== undefined) await rm(staging, { recursive: true, force: true });
   }
-  if (!existsSync(dest))
-    return { ok: false, error: "ast-grep binary missing after extract", log: combine(...steps) };
-  chmodSync(dest, 0o755);
-  steps.push(`installed ast-grep → ${dest}`);
-  return { ok: true, command: dest, log: combine(...steps) };
 }
 
 /** Provision one optional analyzer tool; returns its installed binary path. */
 export async function installTool(config: Config, name: ToolName): Promise<ToolInstallResult> {
   switch (name) {
     case "lizard":
-      return installPipTool(config, "lizard", "lizard");
     case "semgrep":
-      return installPipTool(config, "semgrep", "semgrep");
+      return installPipTool(config, name);
     case "ast-grep":
       return installAstGrep(config);
   }
